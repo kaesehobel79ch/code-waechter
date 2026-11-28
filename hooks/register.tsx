@@ -85,6 +85,7 @@ const KINDS: Record<string, Kind[]> = {
   config: ['xml'],
   manifest: ['xml'],
   vcxproj: ['xml'],
+  proj: ['xml'], // eigene MSBuild-Dateien (msbuild.ts prüft ihre Listen, 28.11.2026)
   filters: ['xml'], // *.vcxproj.filters
   svg: ['xml'],
   xsd: ['xml'],

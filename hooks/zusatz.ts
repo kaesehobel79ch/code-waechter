@@ -7,9 +7,11 @@
 //   cs_muster.ts   CS-SQL, CS-RECHTE, CS-WEBVIEW, CS-DLL, CS-TEMPDATEI, CS-REGEX (C#)
 //   js_worker.ts   JS-SSRF, JS-WEITERLEITUNG, JS-CORS, JS-EVAL, JS-XSS, JS-POSTMESSAGE, JS-JWT; WRANGLER-GEHEIMNIS (Cloudflare-Worker)
 //   testbetrug.ts  VERGLEICH-IMMER-WAHR (rot), TEST-UMGEBUNG (C#, Python, JS/TS); testBetrug (alt/neu) ruft register.tsx
+//   msbuild.ts     MSBUILD-SELBSTBEZUG (rot): Liste nimmt sich selbst in ihr Include auf, jede MSBuild-Datei (28.11.2026)
 
 import { csZusatzMuster } from './cs_muster'
 import { WRANGLER_DATEI, jsZusatzMuster, wranglerMuster } from './js_worker'
+import { MSBUILD_DATEI, msbuildBefunde } from './msbuild'
 import { rechteAbschalter } from './rechte'
 import { JS } from './sicherheit'
 import type { SFund } from './sicherheit'
@@ -26,6 +28,7 @@ export function zusatzBefunde(text: string, file: string): SFund[] {
   if (CS.test(file)) funde.push(...csZusatzMuster(text, file))
   if (JS.test(file)) funde.push(...jsZusatzMuster(text, file))
   if (WRANGLER_DATEI.test(file)) funde.push(...wranglerMuster(text, file))
+  if (MSBUILD_DATEI.test(file)) funde.push(...msbuildBefunde(text, file))
   return funde.sort((a, b) => a.line - b.line || a.col - b.col)
 }
 
