@@ -4409,6 +4409,71 @@ test('Selbstmeldung: nach der Antwort meldet der Wächter offene rote Meldungen 
   expect(auftraege.length).toBe(1)
 })
 
+test('Gelöschte Dateien: gelbe Meldungen verschwinden nach der Antwort, die übrigen bleiben und werden gemeldet', async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  on('fs.read', () => ({ value: 'print 1;\n' }))
+  on('process.run', () => ({ value: done }))
+  const weg = new Set<string>()
+  on('fs.exists', (_$, e) => ({ value: !weg.has(String(e.path).toLowerCase()) }))
+  on('turn.complete', () => ({ text: 'fertig' }))
+  const auftraege: string[] = []
+  on('prompt.submit', (_$, e) => {
+    auftraege.push(e.text)
+    return { text: e.text }
+  })
+
+  // ohne freigegebene Ordner: beide gelb (nicht geprüft)
+  const a = await $.tool.call({ tool: 'Write', file_path: 'D:\\Fremd\\geloescht.pl', content: 'x' })
+  expect((a.context ?? []).join('\n')).toContain('Ordner nicht freigegeben')
+  await $.tool.call({ tool: 'Write', file_path: 'D:\\Fremd\\bleibt.pl', content: 'x' })
+  weg.add('d:\\fremd\\geloescht.pl')
+  await $.turn.complete({ answer: 'fertig', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as never)
+
+  expect(auftraege.length).toBe(1)
+  expect(auftraege[0]).toContain('0 rote und 1 gelbe')
+  expect(auftraege[0]).toContain('«bleibt.pl»')
+  expect(auftraege[0]).not.toContain('geloescht.pl')
+  const ui = await $.ui.mount({ plugin: 'code-waechter', component: 'Pane', requestId: 'code-waechter', surface: 'desktop', props: {} } as never)
+  expect(await ui.find({ type: 'Text', text: /geloescht\.pl/ })).toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /bleibt\.pl/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('Gelöschte Dateien: auch rote Meldungen verschwinden nach der Antwort; ist das Vorhandensein unklar, bleibt die Meldung', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  on('fs.read', () => ({ value: 'q\n' }))
+  on('process.run', (_$, e) => {
+    const f = String(e.argv[e.argv.length - 1])
+    return { value: /rot_(weg|unklar)\.py$/.test(f) ? { ...done, exitCode: 1, stdout: `${f}:1:1: undefined name 'q'\n` } : done }
+  })
+  let pruefen = false
+  on('fs.exists', (_$, e) => {
+    const p = String(e.path).toLowerCase()
+    if (pruefen && p.endsWith('rot_unklar.py')) throw new Error('Zugriff verweigert')
+    return { value: !(pruefen && p.endsWith('rot_weg.py')) }
+  })
+  on('turn.complete', () => ({ text: 'fertig' }))
+  const auftraege: string[] = []
+  on('prompt.submit', (_$, e) => {
+    auftraege.push(e.text)
+    return { text: e.text }
+  })
+
+  await $.tool.call({ tool: 'Write', file_path: 'D:\\t\\rot_weg.py', content: 'x' })
+  await $.tool.call({ tool: 'Write', file_path: 'D:\\t\\rot_unklar.py', content: 'x' })
+  pruefen = true
+  await $.turn.complete({ answer: 'fertig', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as never)
+
+  expect(auftraege.length).toBe(1)
+  expect(auftraege[0]).toContain('1 rote und 0 gelbe')
+  expect(auftraege[0]).toContain('«rot_unklar.py»')
+  expect(auftraege[0]).not.toContain('rot_weg.py')
+})
+
 test('Selbstmeldung: dieselbe Datei höchstens dreimal, damit eine unbehebbare Meldung keine Schleife macht', VERTRAUT, async ($, on) => {
   withTemp(on)
   const uhr = mock.clock(on)

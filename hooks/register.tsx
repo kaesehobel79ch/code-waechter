@@ -1648,6 +1648,7 @@ function protokollGueltig(p: unknown): ProtoStand {
 }
 
 const gibtEs = async ($: any, pfad: string): Promise<boolean> =>
+  // stat scheitert, wenn es den Pfad nicht gibt: das ist hier die Antwort "nein", kein Fehler, der gemeldet werden müsste
   (await Promise.resolve($.fs.stat(pfad)).then(
     () => true,
     () => false,
@@ -5013,6 +5014,29 @@ async function addToLog($: any, e: Omit<WaechterEntry, 'at' | 'group' | 'fixed'>
   if (f && f.status === 'fehler') openErrors.set(e.path, { file: e.file, detail: f.detail, sid })
 }
 
+// Meldungen gelöschter Dateien (29.11.2026: zwei gelbe Meldungen gelöschter Probedateien blieben stehen, weil nur rote
+// Fehler beim Erinnern auf ihre Datei geprüft wurden): Rote und gelbe Einträge, deren Datei es nicht mehr gibt, verschwinden aus der
+// Anzeige und aus den Erinnerungen. Scans haben keine einzelne Datei. Lässt sich das Vorhandensein nicht feststellen, bleibt die
+// Meldung stehen (lieber eine Meldung zu viel als eine still verschwundene). Weggeräumt wird nur der gelesene Stand: Schreibt
+// jemand die Datei inzwischen neu, bleibt sein neuer Eintrag.
+export async function geloeschteWegraeumen($: any): Promise<number> {
+  const offen = (await read($, logAtom)).filter(x => (x.status === 'fehler' || x.status === 'ungeprueft') && !x.path.startsWith('scan:'))
+  const weg = new Set<string>()
+  for (const x of offen) {
+    let da = true
+    try {
+      da = Boolean(await $.fs.exists(x.path))
+    } catch {
+      da = true // nicht feststellbar: die Meldung bleibt (siehe oben)
+    }
+    if (!da) weg.add(`${x.path.toLowerCase()}|${x.at}`)
+  }
+  if (weg.size === 0) return 0
+  for (const k of [...openErrors.keys()]) if (offen.some(x => weg.has(`${x.path.toLowerCase()}|${x.at}`) && same(x.path, k))) openErrors.delete(k)
+  await safe(update($, logAtom, l => l.filter(x => !weg.has(`${x.path.toLowerCase()}|${x.at}`))))
+  return weg.size
+}
+
 // Prüfen, ob offene Fehler noch bestehen: Gibt es die Datei nicht mehr, verschwindet die Meldung. Sonst erinnert der Wächter
 // (höchstens alle 10 Minuten) an Fehler in anderen Dateien, damit sie nicht liegen bleiben.
 async function openReminder($: any, currentPath: string): Promise<string | undefined> {
@@ -5128,6 +5152,7 @@ async function autoReport($: any, e: any, next: any): Promise<any> {
   // Nur nach einer fertigen Antwort des Chats selbst (nicht eines Helfers, nicht nach einem Abbruch).
   if (e.agentId !== undefined || e.reason !== 'answer') return ran
   try {
+    await geloeschteWegraeumen($)
     const rows = takeForReport(openForReport(await read($, logAtom), await $.clock.now()))
     if (rows.length > 0) void safe($.prompt.submit({ text: reportText(rows) }))
   } catch {
