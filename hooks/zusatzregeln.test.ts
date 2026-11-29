@@ -183,7 +183,8 @@ test('Zusatzregeln C#: ist Meziantou geladen, liest der Bau die DLL je Roslyn-Fa
   expect(regeln).toContain('dotnet_code_quality.CA5403.excluded_symbol_names = <Main>$')
   expect(regeln).not.toContain('severity = none')
   expect(regeln).not.toContain('MA0155')
-  expect(regeln.trim().split('\n').length).toBe(12)
+  // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") kommen 4 Zeilen dazu: CA2000, CA2213, CA1849, CA2002 eingeschaltet.
+  expect(regeln.trim().split('\n').length).toBe(16)
 })
 
 test('Zusatzregeln C#: ohne geladenes Meziantou und ohne none.editorconfig bleibt der Bau wie bisher (Gegenprobe)', VERTRAUT, async ($, on) => {
@@ -208,7 +209,8 @@ test('Zusatzregeln C#: ohne geladenes Meziantou und ohne none.editorconfig bleib
     expect(s.props).not.toContain('<Analyzer')
     expect(s.props).not.toContain('meziantou')
     expect(s.regeln).not.toContain('MA0')
-    expect(s.regeln.trim().split('\n').length).toBe(5)
+    // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") kommen 4 Zeilen dazu: CA2000, CA2213, CA1849, CA2002 eingeschaltet.
+    expect(s.regeln.trim().split('\n').length).toBe(9)
   }
 })
 
@@ -274,7 +276,8 @@ test('Zusatzregeln C#: die sieben MA-Regeln sind Vorschläge (kein Fehler), MA01
 })
 
 // ====================================================================================== JavaScript: eslint-plugin-no-unsanitized
-// Die Einstellungsdatei bis 27.11.2026 (ohne Plugin muss sie Zeichen für Zeichen gleich bleiben).
+// Die Einstellungsdatei ohne Plugin, Zeichen für Zeichen. Stand 28.11.2026 abends: mit den Regeln der Lückenliste (Welle 1, von
+// der Benutzer freigegeben "Beides ja"); bis dahin endete die Regelzeile nach eqeqeq.
 const ESLINT_ALT = [
   "import js from '@eslint/js'",
   "import globals from 'globals'",
@@ -282,7 +285,10 @@ const ESLINT_ALT = [
   '  js.configs.recommended,',
   '  {',
   "    languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.browser, ...globals.node } },",
-  "    rules: { 'no-unused-vars': 'warn', 'no-undef': 'warn', 'prefer-const': 'warn', 'no-var': 'warn', eqeqeq: ['warn', 'smart'] },",
+  "    rules: { 'no-unused-vars': 'warn', 'no-undef': 'warn', 'prefer-const': 'warn', 'no-var': 'warn', eqeqeq: ['warn', 'smart'], " +
+    "'array-callback-return': 'warn', 'no-self-compare': 'warn', 'no-template-curly-in-string': 'warn', 'require-atomic-updates': 'warn', " +
+    "'no-unmodified-loop-condition': 'warn', 'no-constructor-return': 'warn', 'no-promise-executor-return': 'warn', 'no-unreachable-loop': 'warn', " +
+    "'no-useless-assignment': 'warn' },",
   '  },',
   ']',
   '',
@@ -306,6 +312,20 @@ function eslintLauf(on: On, da: (p: string) => boolean, ruleId: string) {
     return { value: { ...done, exitCode: 1, stdout: meldung } }
   })
   return { geschrieben, laeufe }
+}
+
+// Lückenliste Welle 1 (28.11.2026): no-self-compare und no-unreachable-loop sind beim Laufen sicher falsch (rot), die übrigen neuen
+// Regeln aus "Possible Problems" Vorschläge.
+for (const [regel, rot] of [['no-self-compare', true], ['no-unreachable-loop', true], ['array-callback-return', false], ['require-atomic-updates', false]] as const) {
+  test(`Zusatzregeln JS (Welle 1): ${regel} ist ${rot ? 'ein Fehler' : 'ein Vorschlag'}`, VERTRAUT, async ($, on) => {
+    withTemp(on)
+    mock.clock(on)
+    eslintLauf(on, p => !/\\nounsanitized\\/i.test(p), regel)
+    const text = await write($, 'D:\\j\\x.js')
+    expect(text).toContain(regel)
+    if (rot) expect(text).toContain('✖ «x.js»')
+    else expect(text).toContain('✔ «x.js»')
+  })
 }
 
 test('Zusatzregeln JS: mit no-unsanitized lädt die Einstellungsdatei den Plugin neben ESLint, seine Meldung ist ein Vorschlag mit Regelnamen', VERTRAUT, async ($, on) => {

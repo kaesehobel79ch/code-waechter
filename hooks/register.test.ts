@@ -74,7 +74,7 @@ test('C#-Syntaxprüfung verlangt volle Pfade, sonst gilt der eigene Fehler als F
   expect(cscArgs).toContain('-fullpaths')
 })
 
-// Umlaute (Gegenproben zu den Messungen vom 21.10.2026): csc.dll, cl.exe und der PowerShell-Parser schreiben im Windows-Zeichensatz;
+// Umlaute (Gegenprobe zu den Messungen vom 21.10.2026): csc.dll, cl.exe und der PowerShell-Parser schreiben im Windows-Zeichensatz;
 // die Mod liest UTF-8, die Umlaute kämen als "�" an, auch in Pfaden wie "Bär" oder "Prüfordner für Übungen".
 test('C#-Syntaxprüfung verlangt UTF-8-Ausgabe und englische Meldungen', VERTRAUT, async ($, on) => {
   withTemp(on)
@@ -1048,6 +1048,8 @@ test('/scan zählt verständlich: Projektdatei und C#-Dateien beim Übersetzen, 
 function scannerOhneFunde(pfad: string, writes: { path: string }[]): string | undefined {
   if (/\\code-waechter\\gitleaks-[^\\]*\.json$/i.test(pfad)) return '[]'
   if (/\\code-waechter\\(?:devskim-[^\\]*\.txt|cppcheck-[^\\]*\.out)$/i.test(pfad)) return ''
+  const s = /^(.*\\code-waechter)\\semgrep-(?!regeln)([^\\]*?)(?:-python|-typescript)?\.json$/i.exec(pfad)
+  if (s) return JSON.stringify({ results: [], errors: [], skipped_rules: [], paths: { scanned: writes.filter(w => w.path.startsWith(`${s[1]}\\spiegel-`)).map(w => w.path) } })
   const b = /^(.*\\code-waechter)\\bandit-([^\\]*)\.json$/i.exec(pfad)
   if (!b) return undefined
   const spiegel = `${b[1]}\\spiegel-${b[2]}\\`
@@ -1077,6 +1079,7 @@ function scanSetup(on: any, projects: string, tree: Record<string, unknown[] | '
   })
   const checked: string[] = []
   on('process.run', (_$: any, e: any) => {
+    if (/semgrep/i.test(String(e.argv[0]))) return { value: done }
     const file = e.argv.find((a: string) => /\.py$/i.test(a))
     if (file) checked.push(file)
     return {
@@ -1738,6 +1741,44 @@ test('C#: Sicherheitsregeln wie CA5389 (ZIP Slip) und CA2300 sind Fehler; CA5350
   }
 })
 
+// Lückenliste 28.11.2026, Welle 1 ("Beides ja"): Logikfehler, die beim Laufen sicher falsch sind, sind rot; die vier an echten
+// Projekten lauten Regeln (CA2000, CA2213, CA1849, CA1310) bleiben Vorschläge. Die Einstellungsdatei schaltet CA2000, CA2213, CA1849
+// und CA2002 ein (Recommended lässt sie aus).
+test('C#: nicht abgewartet, Rückgabe verworfen, = statt ==, Selbstzuweisung, schwache Sperre, Null-Zugriff sind Fehler; CA2000/CA2213/CA1849 bleiben Vorschläge', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  on('fs.list', () => ({ value: projectList }))
+  on('fs.read', () => ({ value: 'class A { }\n' }))
+  const geschrieben: string[] = []
+  on('fs.write', (_$, e) => {
+    geschrieben.push(String(e.text))
+    return { value: undefined }
+  })
+  let warnung = 'CS4014'
+  on('process.run', (_$, e) => {
+    if (e.argv[0] === 'cmd') return { value: { ...done, stdout: 'C:\\Temp\r\n' } }
+    if (e.argv.includes('msbuild')) return { value: { ...done, stdout: JSON.stringify({ Items: { Compile: [{ FullPath: 'D:\\Proj\\W.cs' }] } }) } }
+    if (SCANNER_LAUF(e.argv)) return { value: done }
+    return { value: { ...done, stdout: `D:\\Proj\\W.cs(7,13): warning ${warnung}: Probe [D:\\Proj\\Mod.csproj]\r\n` } }
+  })
+  const pruefe = async (code: string) => {
+    warnung = code
+    return ((await $.tool.call({ tool: 'Write', file_path: 'D:\\Proj\\W.cs', content: 'x' })).context ?? []).join('\n')
+  }
+  for (const rot of ['CS4014', 'CA2012', 'CA1806', 'CS0665', 'CS1717', 'CA2011', 'CA2002', 'CS8602', 'CS8629']) {
+    const text = await pruefe(rot)
+    expect(text).toContain('✖ «W.cs»')
+    expect(text).toContain(rot)
+  }
+  for (const vorschlag of ['CA2000', 'CA2213', 'CA1849', 'CS8632']) {
+    const text = await pruefe(vorschlag)
+    expect(text).not.toContain('✖ «W.cs»')
+  }
+  const einstellung = geschrieben.find(t => t.startsWith('is_global = true')) ?? ''
+  for (const r of ['CA2000', 'CA2213', 'CA1849', 'CA2002']) expect(einstellung).toContain(`dotnet_diagnostic.${r}.severity = warning`)
+})
+
 test('Cloudflare-Token (cfk_, cfut_, cfat_, cfoat_) sind rot, ohne den Wert zu zeigen; ein kurzer Text mit dem Präfix nicht', VERTRAUT, async ($, on) => {
   mock.clock(on)
   on('tool.call', () => toolAnswer as never)
@@ -2094,7 +2135,7 @@ test('Sicherheit: Steuerzeichen und versteckte Zeichen aus der Datei kommen nich
   expect(text).not.toContain('1234567890ABCDEF')
 })
 
-// ====================================================================================== Gegenproben Fassung 0.4.0
+// ====================================================================================== Gegenprobe Fassung 0.4.0
 // Je bestätigtem Fund der Prüfung vom 22.10.2026 ein Test: der Fehler muss gefunden werden, gültiger Code darf nicht rot werden.
 
 const write = async ($: any, file: string): Promise<string> => ((await $.tool.call({ tool: 'Write', file_path: file, content: 'x' })).context ?? []).join('\n')
@@ -3751,7 +3792,7 @@ test('Installationsorte: liegen in DOTNET_ROOT ein altes und unter Program Files
   expect(started.some(a => a.includes('6.0.100'))).toBe(false)
 })
 
-// ====================================================================================== Gegenproben Sprachen
+// ====================================================================================== Gegenprobe Sprachen
 // Je bestätigtem Befund ein Test: falsche Stelle, falsche Datei oder stille Lücke.
 
 test('Unity-.meta ohne PyYAML: nur die guid geprüft, das steht offen beim ✔', VERTRAUT, async ($, on) => {
@@ -4049,7 +4090,7 @@ test('Befehl kopiert eine Datei: das Ziel wird geprüft, obwohl es die alte Änd
   on('process.run', () => ({ value: done }))
 
   const kopie = await $.tool.call({ tool: 'PowerShell', command: "Copy-Item 'D:\\alt\\quelle.py' 'D:\\proj\\x.py'" })
-  // Gegenproben: ein Befehl ohne Kopieren, der eine alte Datei nur nennt, prüft nichts; das Wort "copy" in einem Text macht
+  // Gegenprobe: ein Befehl ohne Kopieren, der eine alte Datei nur nennt, prüft nichts; das Wort "copy" in einem Text macht
   // keinen Kopierbefehl.
   const lesen = await $.tool.call({ tool: 'PowerShell', command: "Get-Content 'D:\\proj\\y.py'" })
   const text = await $.tool.call({ tool: 'Bash', command: "git commit -m 'fix copy bug' D:/proj/z.py" })
@@ -4829,7 +4870,9 @@ test('C#-Bau: CA5390 und CA5403 bleiben an, ohne Rechnung über Methodengrenzen 
   }
   // Keine Regel ist abgeschaltet: jede abgeschaltete Regel wäre eine stille Lücke.
   expect(regeln).not.toContain('severity = none')
-  expect(regeln.trim().split('\n').length).toBe(5)
+  // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") schaltet die Datei dazu CA2000, CA2213, CA1849 und CA2002 ein: 5 + 4 Zeilen.
+  for (const r of ['CA2000', 'CA2213', 'CA1849', 'CA2002']) expect(regeln).toContain(`dotnet_diagnostic.${r}.severity = warning`)
+  expect(regeln.trim().split('\n').length).toBe(9)
 })
 
 test('C#-Bau: hängt der Bau bis zur Zeitgrenze, übersetzt der Wächter ohne CA5390/CA5403 neu und sagt das offen; ein anderer Fehler baut nicht neu (Gegenprobe)', VERTRAUT, async ($, on) => {
@@ -5372,14 +5415,16 @@ test('C# allein: hängt der Lauf an CA5390/CA5403, läuft er ohne die zwei neu u
   expect(Object.values(geschrieben).some(v => v.includes('dotnet_diagnostic.CA5390.severity = none'))).toBe(true)
 })
 
-test('C# allein: CA2241 (falsche Platzhalter) ist auch im Übergangsprojekt ein Fehler; ein Vorschlag (CA1806) bleibt ein Vorschlag', VERTRAUT, async ($, on) => {
+// Bis 28.11.2026 stand hier CA1806 als Beispiel für einen Vorschlag; seit der Lückenliste (Welle 1, "Beides ja") ist ein
+// verworfener Rückgabewert ein Fehler. Als Vorschlag dient jetzt CA1849 (blockierender Aufruf, an echten Projekten 18-mal gemessen).
+test('C# allein: CA2241 (falsche Platzhalter) ist auch im Übergangsprojekt ein Fehler; ein Vorschlag (CA1849) bleibt ein Vorschlag', VERTRAUT, async ($, on) => {
   withTemp(on)
   mock.clock(on)
   let code = 'CA2241'
   loseBau(on, () => [], () => ({ value: { ...done, stdout: `D:\\Lose\\A.cs(5,60): warning ${code}: Provide correct arguments to formatting methods [x]\r\n` } }))
 
   expect(await kontext($, 'D:\\Lose\\A.cs')).toContain('✖ «A.cs»')
-  code = 'CA1806'
+  code = 'CA1849'
   const v = await kontext($, 'D:\\Lose\\A.cs', 'y')
   expect(v).toContain('✔ «A.cs»')
   expect(v).toContain('Verbesserungsvorschl')
@@ -6360,4 +6405,82 @@ test('OSV-Scanner im Wächter: auch Sperrdateien ohne eigene Dateiart (poetry.lo
   })
   for (const f of ['D:\\py\\poetry.lock', 'D:\\web\\yarn.lock']) await $.tool.call({ tool: 'Write', file_path: f, content: 'x' })
   expect(osv.map(a => a[a.length - 1])).toEqual(['D:\\py\\poetry.lock', 'D:\\web\\yarn.lock'])
+})
+
+// ---- Semgrep im Wächter (Bauplan "höchstes Niveau" Stufe 2 Punkt 10, 28.11.2026): läuft nach dem Schreiben mit. Gespielt: Semgrep
+// schreibt sein JSON (wie gemessen mit 1.186.0) in die Datei hinter --output; geprüft wird die Kopie im Arbeitsordner der Mod (in
+// einem grossen Projektordner brauchte Semgrep 6,6 s je echter Datei). Die Datei selbst ist harmlos, der Fund kommt nur von Semgrep.
+test('Semgrep im Wächter: ein Datenfluss aus dem Netz macht eine Python-Datei rot, ohne Messdaten und mit eigenen Regeln', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  const datei = 'D:\\py\\app.py'
+  let ziel = ''
+  const funde = () => ({
+    version: '1.186.0',
+    results: [{ check_id: 'FLUSS-PY-DESER-NETZ', path: ziel, start: { line: 1, col: 1, offset: 0 }, end: { line: 1, col: 9, offset: 8 }, extra: { severity: 'ERROR', lines: 'requires login' } }],
+    errors: [],
+    paths: { scanned: [ziel] },
+    skipped_rules: [],
+  })
+  on('tool.call', () => toolAnswer as never)
+  on('fs.read', (_$, e) => ({ value: /\\semgrep-(?!regeln)[^\\]*\.json$/i.test(e.path) ? JSON.stringify(funde()) : 'daten = 1\n' }))
+  const geschrieben: { path: string; text: string }[] = []
+  on('fs.write', (_$, e) => {
+    geschrieben.push({ path: e.path, text: e.text })
+    return { value: undefined }
+  })
+  on('fs.exists', () => ({ value: true }))
+  on('fs.stat', () => ({ value: { kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false } }))
+  const semgrep: (readonly string[])[] = []
+  on('process.run', (_$, e) => {
+    if (/semgrep(?:\.exe)?$/i.test(String(e.argv[0]))) {
+      semgrep.push(e.argv)
+      ziel = String(e.argv[e.argv.length - 1])
+      return { value: done }
+    }
+    return { value: { ...done, stdout: 'CODE-WAECHTER-GEPRUEFT\n' } }
+  })
+  const text = ((await $.tool.call({ tool: 'Write', file_path: datei, content: 'daten = 1\n' })).context ?? []).join('\n')
+  expect(semgrep.length).toBe(1)
+  expect(semgrep[0]).toContain('--metrics=off')
+  expect(semgrep[0]).toContain('--disable-version-check')
+  expect(semgrep[0]).not.toContain('--pro')
+  expect(ziel).toMatch(/^C:\\Temp\\code-waechter\\semgrep-[^\\]+\\0\.py$/)
+  expect(geschrieben.some(w => w.path === ziel && w.text === 'daten = 1\n')).toBe(true)
+  expect(text).toContain('✖ «app.py»')
+  expect(text).toContain('FLUSS-PY-DESER-NETZ')
+})
+
+// pipx legt Semgrep nach %USERPROFILE%\.local\bin (gemessen 28.11.2026); steht es nicht im Suchpfad, gilt dieser Ort. Fehlt es dort auch,
+// steht beim Ergebnis offen "Semgrep fehlt" mit dem Befehl, nie still "geprüft". Alle anderen Programme liegen im Suchpfad C:\leer und
+// melden "geprüft", damit die Grundprüfung läuft (ohne sie zeigt der Wächter die Lücken der Scanner nicht).
+function semgrepOrtProbe(on: On, profil: string | undefined, gefunden: (pfad: string) => boolean) {
+  mock.clock(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'TEMP' ? 'C:\\Temp' : e.name === 'PATH' ? 'C:\\leer' : e.name === 'USERPROFILE' ? profil : undefined }))
+  on('tool.call', () => toolAnswer as never)
+  on('fs.read', () => ({ value: 'daten = 1\n' }))
+  on('fs.write', () => ({ value: undefined }))
+  on('fs.list', () => ({ value: [] }))
+  on('fs.stat', () => ({ value: { kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false } }))
+  on('fs.exists', (_$, e) => ({ value: /semgrep/i.test(e.path) ? gefunden(e.path) : true }))
+  const laeufe: (readonly string[])[] = []
+  on('process.run', (_$, e) => {
+    laeufe.push(e.argv)
+    return { value: { ...done, stdout: 'CODE-WAECHTER-GEPRUEFT\n' } }
+  })
+  return laeufe
+}
+
+test('Semgrep im Wächter: ohne Semgrep im Suchpfad gilt %USERPROFILE%\\.local\\bin\\semgrep.exe (pipx)', VERTRAUT, async ($, on) => {
+  const laeufe = semgrepOrtProbe(on, 'C:\\Users\\Probe', p => p === 'C:\\Users\\Probe\\.local\\bin\\semgrep.exe')
+  await $.tool.call({ tool: 'Write', file_path: 'D:\\py\\ort.py', content: 'daten = 1\n' })
+  expect(laeufe.some(a => a[0] === 'C:\\Users\\Probe\\.local\\bin\\semgrep.exe' && a.includes('--metrics=off'))).toBe(true)
+})
+
+test('Semgrep im Wächter: fehlt Semgrep, steht offen "Semgrep fehlt" mit dem Befehl zum Einrichten', VERTRAUT, async ($, on) => {
+  // Jeder Pfad, der auf \.local\bin\semgrep.exe endet, "gibt es": ohne Benutzerordner darf trotzdem kein halber Pfad gelten.
+  const laeufe = semgrepOrtProbe(on, undefined, p => p.endsWith('\\.local\\bin\\semgrep.exe'))
+  const text = ((await $.tool.call({ tool: 'Write', file_path: 'D:\\py\\fehlt.py', content: 'daten = 1\n' })).context ?? []).join('\n')
+  expect(text).toContain('Semgrep fehlt (einmalig: py -3.14 -m pipx install semgrep)')
+  expect(laeufe.some(a => /semgrep/i.test(String(a[0])))).toBe(false)
 })

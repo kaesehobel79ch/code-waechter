@@ -14,6 +14,7 @@ export type ToolId =
   | 'php' | 'node' | 'typescript' | 'eslint' | 'ruff' | 'phpstan' | 'lua' | 'pyyaml'
   | 'go' | 'ruby' | 'rust' | 'jre' | 'ecj' | 'kotlin' | 'sqlglot' | 'gdscript'
   | 'pyembed' | 'treesitter' | 'zig' | 'luau' | 'sass' | 'glslang' | 'dxc' | 'bicep' | 'meziantou' | 'nounsanitized'
+  | 'psscriptanalyzer' | 'shellcheck' | 'mypy' | 'vsthreading' | 'unityanalyzers' | 'tseslint' | 'jscpd'
 
 type Pip = { spec: string; hashes: string[] }
 
@@ -22,7 +23,9 @@ type Source =
   // strip: so viele Ordnerebenen am Anfang weglassen
   | { art: 'zip' | 'datei'; url: string; sha256: string; name: string }
   | { art: 'tar'; url: string; sha256: string; name: string; teile: string[]; strip: number }
-  | { art: 'npm'; paket: string; lock: string }
+  // ohnePeer: Pakete, deren Partner (peerDependencies, z. B. ESLint) schon ein anderes Werkzeug mitbringt; npm ci läuft dann mit
+  // --legacy-peer-deps, sonst verlangt es die Partner in der Sperrdatei (gemessen 29.11.2026: "Missing: eslint@10.16.0 from lock file").
+  | { art: 'npm'; paket: string; lock: string; ohnePeer?: boolean }
   // python: feste Python-Fassung für fertige Pakete (die reine Python-Fassung des Pakets läuft dann auch unter anderen)
   | { art: 'pip'; pakete: Pip[]; python?: string }
 
@@ -36,6 +39,12 @@ export type ToolDef = {
   exe: string // Pfad im Werkzeugordner, an dem das Programm nach dem Laden liegt
   braucht?: ToolId[]
 }
+
+// typescript-eslint 8.74.0 mit TypeScript 6.0.3 (Lückenliste Welle 2, Rest, 29.11.2026): Paketliste und Sperrdatei für npm ci, erzeugt mit
+// npm install --package-lock-only --legacy-peer-deps (29 Pakete von registry.npmjs.org, jede Prüfsumme dist.integrity nachgeprüft).
+// ESLint selbst steht nicht darin (es liegt schon im Werkzeug eslint, register.tsx findet es über NODE_PATH).
+const TSESLINT_PACKAGE = "{\n  \"private\": true,\n  \"dependencies\": {\n    \"typescript\": \"6.0.3\",\n    \"typescript-eslint\": \"8.74.0\"\n  }\n}\n"
+const TSESLINT_LOCK = "{\n  \"name\": \"tseslint\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"dependencies\": {\n        \"typescript\": \"6.0.3\",\n        \"typescript-eslint\": \"8.74.0\"\n      }\n    },\n    \"node_modules/@eslint-community/eslint-utils\": {\n      \"version\": \"4.10.1\",\n      \"resolved\": \"https://registry.npmjs.org/@eslint-community/eslint-utils/-/eslint-utils-4.10.1.tgz\",\n      \"integrity\": \"sha512-cuadcxVFE8sDK6iWJbs8Sn0av2Nrh2QSGQhVlBW9AaAHqHwjWsZHT8LJ4hFGPh7ASBV2deFdM7H/DPjulmh8rg==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"eslint-visitor-keys\": \"^3.4.3\"\n      },\n      \"engines\": {\n        \"node\": \"^12.22.0 || ^14.17.0 || >=16.0.0\"\n      },\n      \"funding\": {\n        \"url\": \"https://opencollective.com/eslint\"\n      },\n      \"peerDependencies\": {\n        \"eslint\": \"^6.0.0 || ^7.0.0 || >=8.0.0\"\n      }\n    },\n    \"node_modules/@eslint-community/regexpp\": {\n      \"version\": \"4.12.4\",\n      \"resolved\": \"https://registry.npmjs.org/@eslint-community/regexpp/-/regexpp-4.12.4.tgz\",\n      \"integrity\": \"sha512-1qH3WeISXHFS8P3QI0lntHlMrlfTh1OarxlRbPNDEkSCqoyXC3apBE7MDyRKOL8HpuW48aQtff30wvEFww/4ww==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \"^12.0.0 || ^14.0.0 || >=16.0.0\"\n      }\n    },\n    \"node_modules/@isaacs/nonrecursive-glob-match\": {\n      \"version\": \"1.1.0\",\n      \"resolved\": \"https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz\",\n      \"integrity\": \"sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==\",\n      \"license\": \"BlueOak-1.0.0\"\n    },\n    \"node_modules/@typescript-eslint/eslint-plugin\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/eslint-plugin/-/eslint-plugin-8.74.0.tgz\",\n      \"integrity\": \"sha512-z3KXk1+Vm+d82ZRplOoC89ho4Rf1da5ju6sx8//92GnN532U62DGPjECXkkVqtYzIv0zoJlpO39SX2Z9tk6LVw==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@eslint-community/regexpp\": \"^4.12.2\",\n        \"@typescript-eslint/scope-manager\": \"8.74.0\",\n        \"@typescript-eslint/type-utils\": \"8.74.0\",\n        \"@typescript-eslint/utils\": \"8.74.0\",\n        \"@typescript-eslint/visitor-keys\": \"8.74.0\",\n        \"ignore\": \"^7.0.5\",\n        \"natural-compare\": \"^1.4.0\",\n        \"ts-api-utils\": \"^2.5.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"@typescript-eslint/parser\": \"^8.74.0\",\n        \"eslint\": \"^8.57.0 || ^9.0.0 || ^10.0.0\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/parser\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/parser/-/parser-8.74.0.tgz\",\n      \"integrity\": \"sha512-ecr8AYdig7avVkxaHdQvxHnIJ/mOyliO4Gv/uWF8q69vBew/z3sexqBwHUZX5Vql+Ns0w4sH6gBLkICGbOvJkA==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/scope-manager\": \"8.74.0\",\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"@typescript-eslint/typescript-estree\": \"8.74.0\",\n        \"@typescript-eslint/visitor-keys\": \"8.74.0\",\n        \"debug\": \"^4.4.3\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"eslint\": \"^8.57.0 || ^9.0.0 || ^10.0.0\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/project-service\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/project-service/-/project-service-8.74.0.tgz\",\n      \"integrity\": \"sha512-z/mymuE+JlEeSFIv3Mo70EvgG1Zz74Hl0IDfExfXutARAP834bt+MppTD7mVAwmZO0GdxdOAi0jbTam749eH6g==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/tsconfig-utils\": \"^8.74.0\",\n        \"@typescript-eslint/types\": \"^8.74.0\",\n        \"debug\": \"^4.4.3\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/scope-manager\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/scope-manager/-/scope-manager-8.74.0.tgz\",\n      \"integrity\": \"sha512-kpOdpu4CpWN5U38ox3f727DwWRBtUAVhyUJtqTBYe5gf2wYoxac7PgKP14txrxN7ICVtcjlLdzjqfRgpSnDKvQ==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"@typescript-eslint/visitor-keys\": \"8.74.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      }\n    },\n    \"node_modules/@typescript-eslint/tsconfig-utils\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/tsconfig-utils/-/tsconfig-utils-8.74.0.tgz\",\n      \"integrity\": \"sha512-p07wAuaS6BjCYgOSXKJi4YhvTnAf7fiG37e9THcpnYaQEt2QiTTYZWKwUFNgeRiywiMudazhzgddAirZ0GgHtQ==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/type-utils\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/type-utils/-/type-utils-8.74.0.tgz\",\n      \"integrity\": \"sha512-CV3Y3la8l3F9ANfxcfpgSSiQgJTe4IeLEoZV4O/gcW86Ugp8X6SKiQ0vm+QegXaRIbbDMokZZSF3A1CgiU/kPw==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"@typescript-eslint/typescript-estree\": \"8.74.0\",\n        \"@typescript-eslint/utils\": \"8.74.0\",\n        \"debug\": \"^4.4.3\",\n        \"ts-api-utils\": \"^2.5.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"eslint\": \"^8.57.0 || ^9.0.0 || ^10.0.0\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/types\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/types/-/types-8.74.0.tgz\",\n      \"integrity\": \"sha512-MpnMrJCVNpP1iVL8NiHkQZgQqIMBH5ewDGUPBh1pqQXwFtMFjsl1M03QcYPXmv6stCKEiF0PN7CGbU1ZbXFzEA==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      }\n    },\n    \"node_modules/@typescript-eslint/typescript-estree\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz\",\n      \"integrity\": \"sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/project-service\": \"8.74.0\",\n        \"@typescript-eslint/tsconfig-utils\": \"8.74.0\",\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"@typescript-eslint/visitor-keys\": \"8.74.0\",\n        \"debug\": \"^4.4.3\",\n        \"minimatch\": \"^11.0.1\",\n        \"semver\": \"^7.7.3\",\n        \"tinyglobby\": \"^0.2.15\",\n        \"ts-api-utils\": \"^2.5.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"@typescript/native\": \"npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      },\n      \"peerDependenciesMeta\": {\n        \"@typescript/native\": {\n          \"optional\": true\n        }\n      }\n    },\n    \"node_modules/@typescript-eslint/utils\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/utils/-/utils-8.74.0.tgz\",\n      \"integrity\": \"sha512-IpWXPxXXomzxyTcvjhZJexgdvtTR1TooLAPpuxzaGqQ8BHll1lf4Ysp/BTE/l0U5TJ+x1j7B4bEM8pLRrvY+XA==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@eslint-community/eslint-utils\": \"^4.9.1\",\n        \"@typescript-eslint/scope-manager\": \"8.74.0\",\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"@typescript-eslint/typescript-estree\": \"8.74.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"eslint\": \"^8.57.0 || ^9.0.0 || ^10.0.0\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    },\n    \"node_modules/@typescript-eslint/visitor-keys\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/@typescript-eslint/visitor-keys/-/visitor-keys-8.74.0.tgz\",\n      \"integrity\": \"sha512-XSZmOtMUbWCBIM+2BK134FyMFxmll1mW2mPLk/PSwYQYzGIPMgJAqL929U4qXVizLv7Xq5b7r41/o7Ombuwk0g==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/types\": \"8.74.0\",\n        \"eslint-visitor-keys\": \"^5.0.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      }\n    },\n    \"node_modules/@typescript-eslint/visitor-keys/node_modules/eslint-visitor-keys\": {\n      \"version\": \"5.0.1\",\n      \"resolved\": \"https://registry.npmjs.org/eslint-visitor-keys/-/eslint-visitor-keys-5.0.1.tgz\",\n      \"integrity\": \"sha512-tD40eHxA35h0PEIZNeIjkHoDR4YjjJp34biM0mDvplBe//mB+IHCqHDGV7pxF+7MklTvighcCPPZC7ynWyjdTA==\",\n      \"license\": \"Apache-2.0\",\n      \"engines\": {\n        \"node\": \"^20.19.0 || ^22.13.0 || >=24\"\n      },\n      \"funding\": {\n        \"url\": \"https://opencollective.com/eslint\"\n      }\n    },\n    \"node_modules/balanced-match\": {\n      \"version\": \"4.0.4\",\n      \"resolved\": \"https://registry.npmjs.org/balanced-match/-/balanced-match-4.0.4.tgz\",\n      \"integrity\": \"sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \"18 || 20 || >=22\"\n      }\n    },\n    \"node_modules/brace-expansion\": {\n      \"version\": \"5.1.0\",\n      \"resolved\": \"https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.1.0.tgz\",\n      \"integrity\": \"sha512-aa11Dv491GKnYqxaul3aRJ0szew7yMJMfZPnqD44NjGrZXoj62l41OEDDpdpC4eE2P88vBFfLuSyRhpG91NUvg==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"balanced-match\": \"^4.0.2\"\n      },\n      \"engines\": {\n        \"node\": \"20 || >=22\"\n      }\n    },\n    \"node_modules/debug\": {\n      \"version\": \"4.4.3\",\n      \"resolved\": \"https://registry.npmjs.org/debug/-/debug-4.4.3.tgz\",\n      \"integrity\": \"sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"ms\": \"^2.1.3\"\n      },\n      \"engines\": {\n        \"node\": \">=6.0\"\n      },\n      \"peerDependenciesMeta\": {\n        \"supports-color\": {\n          \"optional\": true\n        }\n      }\n    },\n    \"node_modules/eslint-visitor-keys\": {\n      \"version\": \"3.4.3\",\n      \"resolved\": \"https://registry.npmjs.org/eslint-visitor-keys/-/eslint-visitor-keys-3.4.3.tgz\",\n      \"integrity\": \"sha512-wpc+LXeiyiisxPlEkUzU6svyS1frIO3Mgxj1fdy7Pm8Ygzguax2N3Fa/D/ag1WqbOprdI+uY6wMUl8/a2G+iag==\",\n      \"license\": \"Apache-2.0\",\n      \"engines\": {\n        \"node\": \"^12.22.0 || ^14.17.0 || >=16.0.0\"\n      },\n      \"funding\": {\n        \"url\": \"https://opencollective.com/eslint\"\n      }\n    },\n    \"node_modules/fdir\": {\n      \"version\": \"6.5.0\",\n      \"resolved\": \"https://registry.npmjs.org/fdir/-/fdir-6.5.0.tgz\",\n      \"integrity\": \"sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \">=12.0.0\"\n      },\n      \"peerDependencies\": {\n        \"picomatch\": \"^3 || ^4\"\n      },\n      \"peerDependenciesMeta\": {\n        \"picomatch\": {\n          \"optional\": true\n        }\n      }\n    },\n    \"node_modules/ignore\": {\n      \"version\": \"7.0.17\",\n      \"resolved\": \"https://registry.npmjs.org/ignore/-/ignore-7.0.17.tgz\",\n      \"integrity\": \"sha512-0c3zcBRlWmcKhcIQWckzkYncJRv5HHB8O32wO/FcWL8DDXWDJgiEF6SX9ThbTv5h/eZ+xJK+VvDjjQ+cQJhp3Q==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \">= 4\"\n      }\n    },\n    \"node_modules/minimatch\": {\n      \"version\": \"11.0.9\",\n      \"resolved\": \"https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz\",\n      \"integrity\": \"sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==\",\n      \"license\": \"BlueOak-1.0.0\",\n      \"dependencies\": {\n        \"@isaacs/nonrecursive-glob-match\": \"^1.1.0\",\n        \"brace-expansion\": \"^5.0.12\"\n      },\n      \"engines\": {\n        \"node\": \"20 || >=22\"\n      },\n      \"funding\": {\n        \"url\": \"https://github.com/sponsors/isaacs\"\n      }\n    },\n    \"node_modules/ms\": {\n      \"version\": \"2.1.3\",\n      \"resolved\": \"https://registry.npmjs.org/ms/-/ms-2.1.3.tgz\",\n      \"integrity\": \"sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==\",\n      \"license\": \"MIT\"\n    },\n    \"node_modules/natural-compare\": {\n      \"version\": \"1.4.0\",\n      \"resolved\": \"https://registry.npmjs.org/natural-compare/-/natural-compare-1.4.0.tgz\",\n      \"integrity\": \"sha512-OWND8ei3VtNC9h7V60qff3SVobHr996CTwgxubgyQYEpg290h9J0buyECNNJexkFm5sOajh5G116RYA1c8ZMSw==\",\n      \"license\": \"MIT\"\n    },\n    \"node_modules/picomatch\": {\n      \"version\": \"4.0.7\",\n      \"resolved\": \"https://registry.npmjs.org/picomatch/-/picomatch-4.0.7.tgz\",\n      \"integrity\": \"sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \">=12\"\n      },\n      \"funding\": {\n        \"url\": \"https://github.com/sponsors/jonschlinkert\"\n      }\n    },\n    \"node_modules/semver\": {\n      \"version\": \"7.8.6\",\n      \"resolved\": \"https://registry.npmjs.org/semver/-/semver-7.8.6.tgz\",\n      \"integrity\": \"sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==\",\n      \"license\": \"ISC\",\n      \"bin\": {\n        \"semver\": \"bin/semver.js\"\n      },\n      \"engines\": {\n        \"node\": \">=10\"\n      }\n    },\n    \"node_modules/tinyglobby\": {\n      \"version\": \"0.2.17\",\n      \"resolved\": \"https://registry.npmjs.org/tinyglobby/-/tinyglobby-0.2.17.tgz\",\n      \"integrity\": \"sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"fdir\": \"^6.5.0\",\n        \"picomatch\": \"^4.0.4\"\n      },\n      \"engines\": {\n        \"node\": \">=12.0.0\"\n      },\n      \"funding\": {\n        \"url\": \"https://github.com/sponsors/SuperchupuDev\"\n      }\n    },\n    \"node_modules/ts-api-utils\": {\n      \"version\": \"2.5.0\",\n      \"resolved\": \"https://registry.npmjs.org/ts-api-utils/-/ts-api-utils-2.5.0.tgz\",\n      \"integrity\": \"sha512-OJ/ibxhPlqrMM0UiNHJ/0CKQkoKF243/AEmplt3qpRgkW8VG7IfOS41h7V8TjITqdByHzrjcS/2si+y4lIh8NA==\",\n      \"license\": \"MIT\",\n      \"engines\": {\n        \"node\": \">=18.12\"\n      },\n      \"peerDependencies\": {\n        \"typescript\": \">=4.8.4\"\n      }\n    },\n    \"node_modules/typescript\": {\n      \"version\": \"6.0.3\",\n      \"resolved\": \"https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz\",\n      \"integrity\": \"sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==\",\n      \"license\": \"Apache-2.0\",\n      \"bin\": {\n        \"tsc\": \"bin/tsc\",\n        \"tsserver\": \"bin/tsserver\"\n      },\n      \"engines\": {\n        \"node\": \">=14.17\"\n      }\n    },\n    \"node_modules/typescript-eslint\": {\n      \"version\": \"8.74.0\",\n      \"resolved\": \"https://registry.npmjs.org/typescript-eslint/-/typescript-eslint-8.74.0.tgz\",\n      \"integrity\": \"sha512-OsWQlsedt1ZpZXfZZMNK3m4SoQONFFcy4h/uRznsCeRfVuEic3gh4KGUs2pJJ5o0Jj0Jr7keUHQGN1Ns9aDw7Q==\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"@typescript-eslint/eslint-plugin\": \"8.74.0\",\n        \"@typescript-eslint/parser\": \"8.74.0\",\n        \"@typescript-eslint/typescript-estree\": \"8.74.0\",\n        \"@typescript-eslint/utils\": \"8.74.0\"\n      },\n      \"engines\": {\n        \"node\": \"^18.18.0 || ^20.9.0 || >=21.1.0\"\n      },\n      \"funding\": {\n        \"type\": \"opencollective\",\n        \"url\": \"https://opencollective.com/typescript-eslint\"\n      },\n      \"peerDependencies\": {\n        \"eslint\": \"^8.57.0 || ^9.0.0 || ^10.0.0\",\n        \"typescript\": \">=4.8.4 <6.1.0\"\n      }\n    }\n  }\n}\n"
 
 export const TOOLS: ToolDef[] = [
   {
@@ -502,6 +511,169 @@ export const TOOLS: ToolDef[] = [
     exe: 'nounsanitized\\index.js',
     braucht: ['eslint'],
   },
+  // ---- Welle 2 (28.11.2026, "Beides ja" auf "Downloads für Welle 2 freigeben?"); Auswertung in zusatzwerkzeuge.ts.
+  {
+    id: 'psscriptanalyzer',
+    titel: 'PSScriptAnalyzer (PowerShell, Microsoft)',
+    version: '1.25.0',
+    mb: 15,
+    wofuer: [
+      'PowerShell-Skripte: Sicherheitsfehler (Invoke-Expression, Kennwort als Text …) rot, mögliche Fehler als Vorschläge; behalten werden nur die DLLs und Settings',
+      'PowerShell scripts: security errors (Invoke-Expression, password as plain text …) red, possible bugs as suggestions; only the DLLs and Settings are kept',
+    ],
+    quelle: {
+      art: 'tar',
+      // Das Paket der PowerShell Gallery ist ein ZIP (.nupkg, MIT, Herausgeber Microsoft). Die Adresse leitet auf
+      // cdn.powershellgallery.com/packages/psscriptanalyzer.1.25.0.nupkg weiter (gemessen). PackageHash (SHA512) der Gallery stimmt mit
+      // der geladenen Datei; die SHA-256 ist daran gemessen (29.11.2026, 14'658'674 Byte). Behalten werden die Teile für Windows
+      // PowerShell 5.1 (rund 7 MB statt 300 MB mit den Vergleichsdaten compatibility_profiles); ohne Settings bricht
+      // Invoke-ScriptAnalyzer mit "PowerShellVersion" ab, ohne PSScriptAnalyzer.psd1 mit "Unable to find the PSScriptAnalyzer module
+      // root" (beides gemessen; die .psd1 wird nur gelesen, die DLL wird direkt geladen). Zusammen 6,7 MB.
+      url: 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.25.0',
+      sha256: '14e634c828eb98efb9f40b2918ba90f139ed5eccdf663a2a747736d996995d60',
+      name: 'psscriptanalyzer.zip',
+      teile: [
+        'PSScriptAnalyzer.psd1',
+        'Microsoft.Windows.PowerShell.ScriptAnalyzer.dll',
+        'Microsoft.Windows.PowerShell.ScriptAnalyzer.BuiltinRules.dll',
+        'Microsoft.PowerShell.CrossCompatibility.dll',
+        'Newtonsoft.Json.dll',
+        'Settings',
+        'LICENSE',
+        'ThirdPartyNotices.txt',
+      ],
+      strip: 0,
+    },
+    exe: 'psscriptanalyzer\\Microsoft.Windows.PowerShell.ScriptAnalyzer.dll',
+  },
+  {
+    id: 'shellcheck',
+    titel: 'ShellCheck (Bash/sh)',
+    version: '0.11.0',
+    mb: 8,
+    wofuer: ['Shell-Skripte: Fehler rot, Warnungen als Vorschläge (entpackt 35 MB)', 'shell scripts: errors red, warnings as suggestions (35 MB unpacked)'],
+    quelle: {
+      art: 'zip',
+      // GitHub-Freigabe koalaman/shellcheck v0.11.0, GPL-3.0. Prüfsumme der Freigabe (digest) stimmt mit der geladenen Datei
+      // (29.11.2026, 8'068'167 Byte).
+      url: 'https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.zip',
+      sha256: '8a4e35ab0b331c85d73567b12f2a444df187f483e5079ceffa6bda1faa2e740e',
+      name: 'shellcheck.zip',
+    },
+    exe: 'shellcheck\\shellcheck.exe',
+  },
+  {
+    id: 'mypy',
+    titel: 'mypy (Python-Typen)',
+    version: '2.4.1',
+    mb: 14,
+    wofuer: [
+      'Python: falsche Argumente beim Aufruf rot, weitere Typfehler als Vorschläge (fertige Pakete für Python 3.14, entpackt 50 MB)',
+      'Python: wrong call arguments red, other type errors as suggestions (ready-made packages for Python 3.14, 50 MB unpacked)',
+    ],
+    quelle: {
+      art: 'pip',
+      // Alle von pypi.org, MIT (typing-extensions PSF-2.0, pathspec MPL-2.0). Hashes aus der Paketquelle (digests.sha256); mypy und
+      // librt sind übersetzt (cp314), ast-serialize gilt ab Python 3.9 (abi3). Probe 29.11.2026: Laden 8 s, Prüfung je Datei 0,3-2,6 s.
+      python: '3.14',
+      pakete: [
+        { spec: 'mypy==2.4.1', hashes: ['51f742d4154824837ca6e92aa81f00eec222700a3c337bd258e5562a3880d75a'] },
+        { spec: 'librt==0.17.0', hashes: ['b88cc48007dae6f2efff4636cbf4cc59eca733aa39472d757f95c694a3a7bfcb'] },
+        { spec: 'ast-serialize==0.13.1', hashes: ['ddf7cbc9c8abf70102c4a088efe154bb86bfb825b0a10e556d2b15972cf99bd7'] },
+        { spec: 'pathspec==1.1.1', hashes: ['a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189'] },
+        { spec: 'mypy-extensions==1.2.0', hashes: ['993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768'] },
+        { spec: 'typing-extensions==4.16.0', hashes: ['481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8'] },
+      ],
+    },
+    exe: 'mypy\\mypy\\__init__.py',
+  },
+  // ---- Welle 2, Rest (29.11.2026: "mach jetzt den Rest und sorg dafür, dass alles drin ist"); Einbindung in register.tsx,
+  // Auswertung in zusatzwerkzeuge.ts.
+  {
+    id: 'vsthreading',
+    titel: 'Microsoft.VisualStudio.Threading.Analyzers (C#)',
+    version: '18.12.1',
+    mb: 1,
+    wofuer: [
+      'Zusatzregeln beim Übersetzen von C#-Projekten: async und Threads (ThreadStatic falsch, Task im using nicht abgewartet rot, weitere als Vorschläge)',
+      'extra rules when building C# projects: async and threads (wrong ThreadStatic, task in using not awaited red, others as suggestions)',
+    ],
+    quelle: {
+      art: 'tar',
+      // NuGet-Paket (ZIP) direkt aus api.nuget.org, MIT, Herausgeber Microsoft. Prüfsumme an der geladenen Datei gemessen (29.11.2026,
+      // 617'113 Byte). Behalten werden die zwei Analysator-DLLs (ohne CodeFixes, die nur Visual Studio braucht), die Listen, die das Paket
+      // sonst als AdditionalFiles einträgt (u. a. Ausnahmen für VSTHRD103), und die Hinweise NOTICE. Zusammen 0,54 MB.
+      url: 'https://api.nuget.org/v3-flatcontainer/microsoft.visualstudio.threading.analyzers/18.12.1/microsoft.visualstudio.threading.analyzers.18.12.1.nupkg',
+      sha256: 'c39e8dcebc83ead26cd23e8f69608ef789a7af6f9c7f8db1742a9275e1fa7b32',
+      name: 'vsthreading.zip',
+      teile: [
+        'analyzers/cs/Microsoft.VisualStudio.Threading.Analyzers.dll',
+        'analyzers/cs/Microsoft.VisualStudio.Threading.Analyzers.CSharp.dll',
+        'buildTransitive/AdditionalFiles',
+        'NOTICE',
+      ],
+      strip: 0,
+    },
+    exe: 'vsthreading\\analyzers\\cs\\Microsoft.VisualStudio.Threading.Analyzers.CSharp.dll',
+  },
+  {
+    id: 'unityanalyzers',
+    titel: 'Microsoft.Unity.Analyzers (Unity-C#)',
+    version: '1.28.0',
+    mb: 1,
+    wofuer: [
+      'Zusatzregeln für Unity-Skripte und Projekte mit UnityEngine-Verweis: falsche Unity-Nachricht, new für Komponenten, Destroy auf Transform … rot, weitere als Vorschläge',
+      'extra rules for Unity scripts and projects referencing UnityEngine: wrong Unity message, new on components, Destroy on Transform … red, others as suggestions',
+    ],
+    quelle: {
+      art: 'tar',
+      // NuGet-Paket (ZIP) direkt aus api.nuget.org, MIT (Lizenzangabe der .nuspec; das Paket verlangt Zustimmung zur Lizenz), Herausgeber
+      // Microsoft. Prüfsumme an der geladenen Datei gemessen (29.11.2026, 168'715 Byte). Behalten: die Analysator-DLL und README.md.
+      url: 'https://api.nuget.org/v3-flatcontainer/microsoft.unity.analyzers/1.28.0/microsoft.unity.analyzers.1.28.0.nupkg',
+      sha256: '8b5fcfc94090a5d925a84c78b0091962a8accd682ef978c4753cffbc01cefb21',
+      name: 'unityanalyzers.zip',
+      teile: ['analyzers/dotnet/cs/Microsoft.Unity.Analyzers.dll', 'README.md'],
+      strip: 0,
+    },
+    exe: 'unityanalyzers\\analyzers\\dotnet\\cs\\Microsoft.Unity.Analyzers.dll',
+  },
+  {
+    id: 'tseslint',
+    titel: 'typescript-eslint (TypeScript mit Typen)',
+    version: '8.74.0',
+    mb: 6,
+    wofuer: [
+      'TypeScript: nicht abgewartete Promise und Promise in einer Bedingung rot, async-Funktion als void-Rückruf Vorschlag (29 Pakete samt TypeScript 6.0.3, entpackt 31 MB)',
+      'TypeScript: floating promises and promises in conditions red, async function as void callback suggestion (29 packages incl. TypeScript 6.0.3, 31 MB unpacked)',
+    ],
+    // Eigene TypeScript-Fassung 6.0.3: typescript-eslint verlangt ">=4.8.4 <6.1.0", das Werkzeug typescript ist 7.0.2 und hat die
+    // Schnittstelle für Programme nicht mehr (package.json exportiert nur lib/version.cjs, nachgesehen 29.11.2026).
+    quelle: { art: 'npm', paket: TSESLINT_PACKAGE, lock: TSESLINT_LOCK, ohnePeer: true },
+    exe: 'tseslint\\node_modules\\typescript-eslint\\dist\\index.js',
+    braucht: ['eslint'],
+  },
+  {
+    id: 'jscpd',
+    titel: 'jscpd (doppelter Code)',
+    version: '5.4.3',
+    mb: 9,
+    wofuer: [
+      'kopierte Blöcke ab 8 Zeilen in derselben Datei, über 200 Sprachen (Vorschläge; ein Programm für Windows x64, entpackt 45 MB)',
+      'copied blocks of 8 lines or more within one file, over 200 languages (suggestions; one program for Windows x64, 45 MB unpacked)',
+    ],
+    quelle: {
+      art: 'tar',
+      // jscpd 5 ist ein fertiges Programm (Rust); das npm-Paket jscpd wählt nur das passende Unterpaket. Geladen wird direkt das für Windows
+      // x64 aus registry.npmjs.org (dist.tarball), MIT, Herausgeber kucherenko. dist.integrity (sha512) stimmt mit der geladenen Datei,
+      // die SHA-256 ist daran gemessen (29.11.2026, 9'185'403 Byte).
+      url: 'https://registry.npmjs.org/jscpd-windows-x64-msvc/-/jscpd-windows-x64-msvc-5.4.3.tgz',
+      sha256: '794984fc6127f28dbf294e80aaa05f2fc5786f7da01b0e3442469ec54c32f451',
+      name: 'jscpd.tgz',
+      teile: [],
+      strip: 1,
+    },
+    exe: 'jscpd\\bin\\jscpd.exe',
+  },
 ]
 
 // ---- Ordner der Werkzeuge: eingestellt (werkzeug_ordner), sonst %LOCALAPPDATA%\Code-Waechter\Werkzeuge.
@@ -717,7 +889,7 @@ async function loadPackage($: any, def: ToolDef, python: string[], dir: string, 
     // npm ci: genau die Fassungen und Prüfsummen der mitgelieferten package-lock.json; passt etwas nicht, bricht es ab.
     return run(
       $,
-      [node, `${nodeDir}\\node_modules\\npm\\bin\\npm-cli.js`, 'ci', '--prefix', ziel, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error'],
+      [node, `${nodeDir}\\node_modules\\npm\\bin\\npm-cli.js`, 'ci', '--prefix', ziel, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', ...(q.ohnePeer ? ['--legacy-peer-deps'] : [])],
       { PATH: `${nodeDir};${path}` },
       LOAD_MS,
       ziel,

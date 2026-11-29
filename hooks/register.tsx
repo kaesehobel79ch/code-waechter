@@ -17,6 +17,11 @@ import type { PaketUmgebung } from './pakete'
 import { istPruefdatei, testBetrug } from './testbetrug'
 import { clangTidyNeben } from './c_analyse'
 import type { CWerkzeuge } from './c_analyse'
+import {
+  DOPPEL_DATEI, PSA_SNIPPET, TSESLINT_KONFIG, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyArgs, mypyAuswerten, psaAuswerten, shellcheckArgs,
+  shellcheckAuswerten, tseslintArgs, tseslintAuswerten, unityZeilen, vsthreadingZeilen,
+} from './zusatzwerkzeuge'
+import type { ZErgebnis } from './zusatzwerkzeuge'
 
 // Code-Wächter: prüft jede Datei, die Claude mit Write oder Edit schreibt, gleich nach dem Schreiben.
 // Gefundene Fehler gehen als Hinweis an Claude (context des Werkzeugergebnisses), damit sie sofort behoben werden.
@@ -86,6 +91,13 @@ const KINDS: Record<string, Kind[]> = {
   manifest: ['xml'],
   vcxproj: ['xml'],
   proj: ['xml'], // eigene MSBuild-Dateien (msbuild.ts prüft ihre Listen, 28.11.2026)
+  // Lückenliste Welle 1 (28.11.2026): ohne Eintrag bekamen diese Dateien nur die Prüfung auf unsichtbare Zeichen und fehlten im /scan.
+  // Veröffentlichungsprofile und Analyse-Einstellungen (bauregeln.ts: abgeschaltete Prüfungen), PowerShell-Daten, C++-Inline-Dateien.
+  pubxml: ['xml'],
+  editorconfig: ['einstellung'],
+  globalconfig: ['einstellung'],
+  psd1: ['powershell'],
+  inl: ['cppheader'],
   filters: ['xml'], // *.vcxproj.filters
   svg: ['xml'],
   xsd: ['xml'],
@@ -1151,7 +1163,12 @@ const pyHintText = (m: string): string =>
 // Ruff (falls geladen): Vorschläge zu Fehlerquellen (B), Leistung (PERF), Vereinfachung (SIM, C4, PIE, RET), Sicherheit (S)
 // und Pylint-Fehlern/Warnungen (PLE, PLW). --isolated: die Einstellungen des Projekts werden nicht gelesen (gleiche Regeln überall).
 // Weggelassen, weil sie in Werkzeug-Skripten fast immer stimmen: assert (S101), subprocess (S404, S603, S607), random (S311).
-const RUFF_SELECT = 'B,PERF,SIM,C4,PIE,RET,S,PLE,PLW'
+// Lückenliste 28.11.2026 (Welle 1, Luecken_Python.txt), dazu: E722 blankes except, BLE001 alles
+// gefangen, PGH003/PGH004 pauschales "type: ignore"/"noqa" (Prüfung abgeschaltet), RUF006 asyncio-Aufgabe ohne Verweis (kann mitten im
+// Lauf verschwinden), DTZ Zeit ohne Zeitzone. Gemessen an echten Python-Dateien: 142 BLE001, 33 DTZ, keine Laufzeit-Abbrüche.
+// Nicht dabei: PLW1514 (open ohne encoding) ist in ruff 0.17.1 eine Vorschau-Regel; --preview ändert auch die Ausgabe (Namen statt
+// Codes, gemessen) und das Verhalten der übrigen Regeln.
+const RUFF_SELECT = 'B,PERF,SIM,C4,PIE,RET,S,PLE,PLW,E722,BLE001,PGH003,PGH004,RUF006,DTZ'
 const RUFF_IGNORE = 'S101,S404,S603,S607,S311'
 
 async function ruffHints($: any, file: string): Promise<Finding[]> {
@@ -1245,7 +1262,9 @@ async function checkPython($: any, file: string): Promise<Outcome> {
     ),
   }
   const deeper = await ruffHints($, file)
-  return withHints(deeper.length > 0 || (await toolPath($, 'ruff')) ? { ...v, what: 'Python (pyflakes, ruff)' } : v, [...hints, ...deeper], file)
+  const vr = withHints(deeper.length > 0 || (await toolPath($, 'ruff')) ? { ...v, what: 'Python (pyflakes, ruff)' } : v, [...hints, ...deeper], file)
+  // mypy (falls geladen) liest die Datei nur, führt nichts aus; ein call-arg-Fehler macht das Ergebnis rot.
+  return zusatzDazu(vr, 'mypy', await mypyLauf($, file), file)
 }
 
 // ====================================================================================== Shell, PowerShell
@@ -1281,7 +1300,8 @@ async function checkBash($: any, file: string): Promise<Outcome> {
   if (!bash) return unchecked(what, t('Git Bash nicht gefunden', 'Git Bash not found'))
   const r = await sh($, [bash, '-n', file])
   if (!r.ok) return unchecked(what, t('bash konnte nicht gestartet werden: ', 'bash could not be started: ') + r.reason)
-  if (r.exitCode === 0) return { status: 'ok', what, others: [] }
+  // ShellCheck nur nach sauberer Schreibweise (bash -n).
+  if (r.exitCode === 0) return zusatzDazu({ status: 'ok', what, others: [] }, 'ShellCheck', await shellcheckLauf($, file), file)
   const findings: Finding[] = []
   // bash schreibt zu einem Fehler oft zwei Zeilen mit derselben Zeilennummer (Meldung und die Stelle im Code): nur die erste zählt.
   const lines = new Set<number>()
@@ -1355,7 +1375,74 @@ async function checkPowerShell($: any, file: string): Promise<Outcome> {
       )
     }
   }
-  return verdict(what, findings, file)
+  const v = verdict(what, findings, file)
+  // PSScriptAnalyzer nur nach sauberer Schreibweise (bei einem Parserfehler zuerst dieser).
+  return v.status === 'ok' ? zusatzDazu(v, 'PSScriptAnalyzer', await psaLauf($, file), file) : v
+}
+
+// ====================================================================================== Zusatzprüfer (Welle 2)
+// PSScriptAnalyzer, ShellCheck und mypy (werkzeuge.ts, Auswertung zusatzwerkzeuge.ts), nur wenn mit /waechter-werkzeuge geladen.
+// Ergebnis: null = nicht geladen (alles wie vorher, keine Meldung "fehlt"); undefined = geladen, aber lief nicht durch (steht offen
+// als Grenze beim ✔); sonst Fehler und Vorschläge.
+type ZLauf = ZErgebnis | undefined | null
+
+async function psaLauf($: any, file: string): Promise<ZLauf> {
+  const dll = await toolPath($, 'psscriptanalyzer')
+  if (!dll) return null
+  // Immer Windows PowerShell 5.1: dafür sind die behaltenen DLLs (die Teile für PowerShell 7 lädt die Mod nicht).
+  const r = await sh($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', PSA_SNIPPET], {
+    env: { CW_PSA: dirName(dll), CW_FILE: file },
+    timeoutMs: 60000,
+  })
+  return r.ok && !r.truncated ? psaAuswerten(r.stdout, file) : undefined
+}
+
+async function shellcheckLauf($: any, file: string): Promise<ZLauf> {
+  const exe = await toolPath($, 'shellcheck')
+  if (!exe) return null
+  const r = await sh($, shellcheckArgs(exe, file, (await readText($, file)) ?? ''), { cwd: await workDir($), timeoutMs: 30000 })
+  return r.ok && !r.truncated ? shellcheckAuswerten(r.stdout, r.exitCode, file) : undefined
+}
+
+async function mypyLauf($: any, file: string): Promise<ZLauf> {
+  const init = await toolPath($, 'mypy')
+  if (!init) return null
+  // init: <Werkzeugordner>\mypy\mypy\__init__.py; PYTHONPATH ist der Ordner darüber (dort liegen mypy und seine Pakete).
+  const dir = dirName(dirName(init))
+  const wd = await workDir($)
+  // Wie bei pyflakes: im Arbeitsordner der Mod und mit PYTHONSAFEPATH, sonst lädt "python -m" Module aus dem aktuellen Ordner.
+  const r = await sh($, mypyArgs(PYTHON, file, `${wd}\\mypy_cache`), { cwd: wd, env: { PYTHONPATH: dir, PYTHONSAFEPATH: '1' }, timeoutMs: 120000 })
+  return r.ok && !r.truncated ? mypyAuswerten(r.stdout, r.exitCode, file, same) : undefined
+}
+
+// jscpd (Lückenliste Welle 2, Rest; /waechter-werkzeuge install jscpd): kopierte Blöcke in derselben Datei, nur Vorschläge
+// (jscpdArgs, jscpdAuswerten in zusatzwerkzeuge.ts). Läuft im Ordner der Sitzung (dort liegt keine .jscpd.json eines Projekts) und
+// schreibt seinen Bericht dorthin. Vorher steht ein Platzhalter in der Berichtsdatei: ein alter Bericht zählt so nie als neuer.
+async function jscpdLauf($: any, file: string): Promise<ZLauf> {
+  const exe = await toolPath($, 'jscpd')
+  if (!exe) return null
+  const dir = await sessionDir($)
+  const name = `jscpd_${shortHash(norm(file).toLowerCase())}`
+  const bericht = `${dir}\\${name}.json`
+  try {
+    await $.fs.write(bericht, '{}')
+  } catch {
+    // Platzhalter nicht schreibbar: ein alter Bericht könnte stehen bleiben, darum zählt der Lauf nicht
+    return undefined
+  }
+  const r = await sh($, jscpdArgs(exe, file, dir, name), { cwd: dir, timeoutMs: 60000 })
+  if (!r.ok || r.exitCode !== 0) return undefined
+  return jscpdAuswerten((await readText($, bericht)) ?? '', file, same)
+}
+
+// Hängt das Ergebnis eines Zusatzprüfers an ein sauberes Ergebnis: Fehler machen es rot, Vorschläge kommen dazu.
+function zusatzDazu(v: Outcome, name: string, z: ZLauf, file: string): Outcome {
+  if (z === null || v.status !== 'ok') return v
+  const limit = (s: string | undefined): string | undefined => (s === undefined ? v.limit : v.limit ? `${v.limit}; ${s}` : s)
+  if (z === undefined) return { ...v, limit: limit(t(`${name} lief nicht durch`, `${name} did not complete`)) }
+  const what = `${v.what} + ${name}`
+  if (z.fehler.length > 0) return { status: 'fehler', what, mine: z.fehler, others: v.others }
+  return withHints({ ...v, what, limit: limit(z.grenze) }, z.hinweise, file)
 }
 
 // ====================================================================================== C# (Projekt übersetzen)
@@ -1750,7 +1837,11 @@ const CS_HINT = /^(?:CS0168|CS0219|CS0162|CS0169|CS0414|CS0649|CS1998|CS4014|CS8
 // Die eingeschalteten Regeln von Meziantou.Analyzer (MA_REGELN, alle als Vorschlag) zählen nur, wenn das Werkzeug geladen ist:
 // bindet ein Projekt Meziantou selbst ein, kämen sonst seine eigenen MA-Meldungen dazu (Gegenprüfung 28.11.2026).
 const MA_HINT = /^MA(?:0009|0022|0042|0100|0129|0134|0147)$/
-const istHinweis = (w: Finding, maGeladen: boolean): boolean => !CS_ROT.test(w.code) && (CS_HINT.test(w.code) || (maGeladen && MA_HINT.test(w.code)))
+// Welche Zusatz-Analysatoren mit /waechter-werkzeuge geladen sind (Meziantou, Threading, Unity): nur deren Regeln zählen.
+type Geladen = { ma: boolean; vs: boolean; unt: boolean }
+const ALLE_GELADEN: Geladen = { ma: true, vs: true, unt: true }
+const istHinweis = (w: Finding, g: Geladen): boolean =>
+  !CS_ROT.test(w.code) && !CS_LOGIK_ROT.test(w.code) && (CS_HINT.test(w.code) || (g.ma && MA_HINT.test(w.code)) || analysatorStufe(w.code, g) === 'hinweis')
 
 // Sicherheitsregeln des Übersetzers, die als Fehler gelten statt als Vorschlag (27.11.2026, Bauplan "höchstes Niveau",
 // Punkt 5): nur die "Do not ..."-Regeln, deren Fund fast nie absichtlich ist - unsichere Deserialisierung (CA23xx), Einschleusung
@@ -1763,6 +1854,17 @@ const istHinweis = (w: Finding, maGeladen: boolean): boolean => !CS_ROT.test(w.c
 // (ECB: ein Programm nutzt es richtig als Baustein für AES-CTR). Gemessen 27.11.2026: CA5389 schlägt in Desktop-Code an.
 export const CS_ROT = /^CA(?:230[015]|231[015]|2321|232[679]|235[246]|300[1-46-9]|301[0-2]|3061|307[5-7]|5351|5359|536[0135]|5364|5373|5374|5378|5380|5384|5385|5387|5389|5390|5397|5399|5401|5403|5404|5405)$/
 const zuFehler = (w: Finding): boolean => w.code === 'CA2241' || CS_ROT.test(w.code)
+
+// Logikfehler, die beim Laufen sicher falsch sind (Lückenliste 28.11.2026, Welle 1, Luecken_CSharp.txt):
+// nicht abgewartete Aufgabe (CS4014, CA2012), Rückgabewert verworfen (CA1806), = statt == bzw. Selbstzuweisung (CS0665, CS1717),
+// rekursive Eigenschaft (CA2011), Sperre auf ein schwaches Objekt wie lock(this) oder einen Text (CA2002), möglicher Null-Zugriff
+// (CS8600-CS8605, CS8607, CS8629: Null wird gelesen oder weitergegeben; nur wo das Projekt Nullable einschaltet). Nicht dabei sind die
+// Deklarations-Warnungen wie CS8618 ("Non-nullable field must contain a non-null value"): Stilfragen, die nach der Vorgabe still bleiben.
+// Gemessen an 39 Projekten echten (cs_regeln_messung.txt): CA1806 3-mal (verworfene HRESULT von DwmSetWindowAttribute in SRM,
+// GetWindowText im Prüfprogramm eabild), alle anderen 0-mal.
+const CS_LOGIK_ROT = /^(?:CS4014|CA2012|CA1806|CS0665|CS1717|CA2011|CA2002|CS860[0-5]|CS8607|CS8629)$/
+// Dazu die roten Regeln der geladenen Analysatoren (VSTHRD_ROT, UNT_ROT in zusatzwerkzeuge.ts): Warnungen, die rot gelten.
+const istFehler = (w: Finding, g: Geladen): boolean => zuFehler(w) || CS_LOGIK_ROT.test(w.code) || analysatorStufe(w.code, g) === 'fehler'
 
 // MSBuild liest beim Bau auch Dateien aus den Ordnern ÜBER dem Projekt, bis zum Laufwerk (Directory.Build.props/.targets,
 // Directory.Packages.props, Directory.Build.rsp; global.json wählt SDKs). Darin kann ein eigener Bauschritt stehen. Liegt so eine
@@ -1798,11 +1900,15 @@ async function foreignBuildFile($: any, project: string): Promise<string | undef
 // Am Projekt ändert sich nichts: eigene .globalconfig, die MSBuild über CustomBeforeMicrosoftCommonProps mitliest. Schlüssel und
 // Kennwörter als Text finden zusätzlich Gitleaks und SEC-GEHEIMNIS.
 const SLOW_RULES = ['CA5390', 'CA5403']
-const ANALYSIS_LIMITED = SLOW_RULES.flatMap(r => [
+// Regeln, die "Recommended" im .NET-SDK nicht einschaltet (analysislevel_10_recommended.globalconfig im SDK 11.0.100 gelesen
+// 28.11.2026): Ressource nicht freigegeben (CA2000, CA2213), blockierender Aufruf in async (CA1849), Sperre auf ein schwaches Objekt
+// (CA2002, rot über CS_LOGIK_ROT). Gemessen an 39 Projekten: CA2000 60, CA1849 18, CA2213 12 - darum Vorschlag, nicht rot.
+const ANALYSIS_MEHR = ['CA2000', 'CA2213', 'CA1849', 'CA2002'].map(r => `dotnet_diagnostic.${r}.severity = warning`)
+const ANALYSIS_LIMITED = [...SLOW_RULES.flatMap(r => [
   `dotnet_code_quality.${r}.interprocedural_analysis_kind = None`,
   `dotnet_code_quality.${r}.excluded_symbol_names = <Main>$`,
-])
-const ANALYSIS_OFF = SLOW_RULES.map(r => `dotnet_diagnostic.${r}.severity = none`)
+]), ...ANALYSIS_MEHR]
+const ANALYSIS_OFF = [...SLOW_RULES.map(r => `dotnet_diagnostic.${r}.severity = none`), ...ANALYSIS_MEHR]
 const SLOW_OFF_NOTE = (): string =>
   t(
     'CA5390 und CA5403 (eingebaute Schlüssel und Zertifikate) nicht geprüft: der Bau hing an diesen zwei Regeln bis zur Zeitgrenze (bekannter Fehler der .NET-Analyse) und wurde ohne sie neu übersetzt',
@@ -1849,17 +1955,67 @@ async function meziantouSetup($: any): Promise<{ lines: string[]; items: string 
   return { lines: MA_REGELN.map(r => `dotnet_diagnostic.${r}.severity = warning`), items }
 }
 
+// Microsoft.VisualStudio.Threading.Analyzers (Lückenliste Welle 2, Rest; /waechter-werkzeuge install vsthreading): in jedem C#-Projekt,
+// wie Meziantou. Beide DLLs (die C#-DLL braucht die gemeinsame) und die Listen, die das Paket sonst über buildTransitive als
+// AdditionalFiles einträgt. Welche Regel rot, Vorschlag oder aus ist: VSTHRD_* in zusatzwerkzeuge.ts (jede ausdrücklich eingestellt).
+const VS_DLL = /\\analyzers\\cs\\Microsoft\.VisualStudio\.Threading\.Analyzers\.CSharp\.dll$/i
+async function vsthreadingSetup($: any): Promise<{ lines: string[]; items: string } | undefined> {
+  const dll = await toolPath($, 'vsthreading')
+  if (!dll || !VS_DLL.test(dll)) return undefined
+  const dir = dll.replace(VS_DLL, '')
+  const basis = `${dir}\\analyzers\\cs\\Microsoft.VisualStudio.Threading.Analyzers.dll`
+  try {
+    if (!(await $.fs.exists(basis))) return undefined
+  } catch {
+    return undefined
+  }
+  const items =
+    `  <ItemGroup Condition="'$(Language)' == 'C#'">\n` +
+    `    <Analyzer Include="${msbuildEscape(basis, true)}" />\n` +
+    `    <Analyzer Include="${msbuildEscape(dll, true)}" />\n` +
+    // nur der Ordner wird maskiert, der Stern bleibt ein Suchmuster von MSBuild
+    `    <AdditionalFiles Include="${msbuildEscape(dir, true)}\\buildTransitive\\AdditionalFiles\\vs-threading.*.txt" />\n` +
+    `  </ItemGroup>\n`
+  return { lines: vsthreadingZeilen(), items }
+}
+
+// Microsoft.Unity.Analyzers (/waechter-werkzeuge install unityanalyzers): nur in Projekten mit UnityEngine-Verweis (Unity-Projekte,
+// Spiel-Mods). Ob ein Projekt UnityEngine nennt, steht erst nach dem Auflösen der Verweise fest (ReferencePath); darum ein eigenes Ziel
+// direkt vor CoreCompile, das den Analysator dann dazunimmt. Gemessen 29.11.2026 an einer Probe: mit Verweis auf
+// UnityEngine.CoreModule.dll meldet der Bau UNT0033 und UNT0010, ohne Verweis (eigene Klasse MonoBehaviour) keine UNT-Meldung.
+// Die Unterdrücker des Pakets (USP0001-USP0023) gelten dann auch: sie lassen z. B. CS0649 für [SerializeField]-Felder und CA1822 für
+// Unity-Nachrichten weg, die Unity selbst füllt bzw. aufruft (doc/index.md der Fassung).
+const UNT_DLL = /\\analyzers\\dotnet\\cs\\Microsoft\.Unity\.Analyzers\.dll$/i
+async function unitySetup($: any): Promise<{ lines: string[]; items: string; dll: string } | undefined> {
+  const dll = await toolPath($, 'unityanalyzers')
+  if (!dll || !UNT_DLL.test(dll)) return undefined
+  const items =
+    `  <Target Name="CodeWaechterUnityAnalyzer" BeforeTargets="CoreCompile" Condition="'$(Language)' == 'C#'">\n` +
+    '    <ItemGroup>\n' +
+    `      <_CodeWaechterUnityRef Include="@(ReferencePath)" Condition="$([System.String]::Copy('%(Filename)').StartsWith('UnityEngine'))" />\n` +
+    `      <Analyzer Include="${msbuildEscape(dll, true)}" Condition="'@(_CodeWaechterUnityRef)' != ''" />\n` +
+    '    </ItemGroup>\n' +
+    '  </Target>\n'
+  return { lines: unityZeilen(), items, dll }
+}
+
+const analysatorenGeladen = async ($: any): Promise<Geladen> => ({
+  ma: (await meziantouSetup($)) !== undefined,
+  vs: (await vsthreadingSetup($)) !== undefined,
+  unt: (await unitySetup($)) !== undefined,
+})
+
 // Schreibt eine Einstellungsdatei (eingelesen vor Microsoft.Common.props) und die zugehörige .globalconfig und liefert die
 // Schalter für dotnet build. Lässt sich das nicht schreiben, läuft der Bau ohne sie: Der Bau schreibt in denselben Ordner (obj,
 // out) und meldet dann selbst den Fehler; hängt er an den zwei Regeln, meldet die Zeitgrenze offen "nicht geprüft".
-// Ist Meziantou.Analyzer geladen, kommt er mit seinen Regeln dazu (meziantouSetup).
+// Ist Meziantou.Analyzer geladen, kommt er mit seinen Regeln dazu (meziantouSetup), ebenso die Threading- und Unity-Analysatoren.
 async function analysisProps($: any, base: string, name: string, lines: string[]): Promise<string[]> {
   const globalConfig = `${base}/${name}.globalconfig`
   const props = `${base}/${name}.props`
-  const ma = await meziantouSetup($)
+  const zusatz = [await meziantouSetup($), await vsthreadingSetup($), await unitySetup($)]
   try {
-    await $.fs.write(globalConfig, ['is_global = true', ...lines, ...(ma?.lines ?? []), ''].join('\n'))
-    await $.fs.write(props, `<Project>\n  <ItemGroup>\n    <GlobalAnalyzerConfigFiles Include="${xmlText(globalConfig)}" />\n  </ItemGroup>\n${ma?.items ?? ''}</Project>\n`)
+    await $.fs.write(globalConfig, ['is_global = true', ...lines, ...zusatz.flatMap(z => z?.lines ?? []), ''].join('\n'))
+    await $.fs.write(props, `<Project>\n  <ItemGroup>\n    <GlobalAnalyzerConfigFiles Include="${xmlText(globalConfig)}" />\n  </ItemGroup>\n${zusatz.map(z => z?.items ?? '').join('')}</Project>\n`)
   } catch {
     return []
   }
@@ -1928,14 +2084,14 @@ async function buildProject($: any, project: string, file: string): Promise<Outc
   }
   // CA2241 (falsche Platzhalter wie "{0} {1}" mit einem Wert, "{0") ist nur eine Warnung, stürzt aber sicher ab (FormatException,
   // gemessen 25.10.2026): darum ein Fehler.
-  const findings = [...parseCompiler(text), ...parseCompiler(text, undefined, 'warning').filter(zuFehler)]
+  const geladen = await analysatorenGeladen($)
+  const findings = [...parseCompiler(text), ...parseCompiler(text, undefined, 'warning').filter(w => istFehler(w, geladen))]
   if (r.exitCode !== 0 && findings.length === 0) {
     const m = /error\s+([A-Z]+\d+):\s*(.*)/.exec(text)
     return unchecked(what, m ? daten(`${m[1]} ${m[2].replace(/\s*\[[^\]]+\]\s*$/, '')}`, 160) : t(`dotnet endete mit Code ${r.exitCode}`, `dotnet exited with code ${r.exitCode}`))
   }
   if (findings.length === 0 && r.truncated) return unchecked(what, TRUNCATED())
-  const maGeladen = (await meziantouSetup($)) !== undefined
-  const hints = parseCompiler(text, undefined, 'warning').filter(w => istHinweis(w, maGeladen))
+  const hints = parseCompiler(text, undefined, 'warning').filter(w => istHinweis(w, geladen))
   const v = withHints(verdict(what, findings, file), hints, file)
   if (v.status !== 'ok' || !/\.(cs|vb|fs|fsi|fsx)$/i.test(file) || norm(file).toLowerCase() === norm(project).toLowerCase()) return withSlowNote(v)
   // Ein Lauf ohne Meldung beweist nichts, wenn das Projekt die Datei gar nicht übersetzt (Compile Remove, eigene Dateiliste;
@@ -2198,12 +2354,12 @@ async function looseRun($: any, files: string[], base: string, settings: LooseSe
     if (code !== 'CS5001' && !POS.test(raw.trim())) unplaced.push(code)
   }
   const noMain = /\berror\s+CS5001\b/.test(text)
-  const found = [...parseCompiler(text), ...parseCompiler(text, undefined, 'warning').filter(zuFehler)].filter(f => f.code !== 'CS5001')
+  const geladen = await analysatorenGeladen($)
+  const found = [...parseCompiler(text), ...parseCompiler(text, undefined, 'warning').filter(w => istFehler(w, geladen))].filter(f => f.code !== 'CS5001')
   if (r.exitCode !== 0 && found.length === 0 && unplaced.length === 0 && !noMain) {
     return { ok: false, reason: t(`dotnet endete mit Code ${r.exitCode} ohne Fehlerzeile`, `dotnet exited with code ${r.exitCode} without an error line`) }
   }
-  const maGeladen = (await meziantouSetup($)) !== undefined
-  return { ok: true, found, unplaced, hints: parseCompiler(text, undefined, 'warning').filter(w => istHinweis(w, maGeladen)), bodies: r.exitCode === 0 || noMain, slowOff }
+  return { ok: true, found, unplaced, hints: parseCompiler(text, undefined, 'warning').filter(w => istHinweis(w, geladen)), bodies: r.exitCode === 0 || noMain, slowOff }
 }
 
 // Unbekannte Namen aus den Fehlertexten ('Foo' could not be found), als Daten gekennzeichnet.
@@ -2265,7 +2421,7 @@ async function checkCsLoose($: any, file: string, project: string | undefined, w
   const projectUsing = (f: Finding): boolean => LOOSE_GLOBAL_USINGS.test(f.file) && LOOSE_MISSING.test(f.code)
   const mineOf = (r: { found: Finding[] }): Finding[] => r.found.filter(f => (same(f.file, file) || projectUsing(f)) && !ignored(f))
   // Ein echter Fehler (keine Warnung wie CA2241) in einer anderen Datei des Laufs.
-  const otherErrors = (r: { found: Finding[] }): boolean => r.found.some(f => !same(f.file, file) && !projectUsing(f) && !zuFehler(f))
+  const otherErrors = (r: { found: Finding[] }): boolean => r.found.some(f => !same(f.file, file) && !projectUsing(f) && !istFehler(f, ALLE_GELADEN))
 
   // Das Umfeld: die Dateien des Projekts oder die übrigen C#-Dateien des Ordners.
   const neighbours = async (): Promise<string[]> => {
@@ -2635,6 +2791,20 @@ async function checkUnityCs($: any, file: string, memo?: Map<string, Promise<Uni
   // die Laufzeit-Bibliothek, gegen die ihre Editor-Skripte übersetzt werden.
   const tag = shortHash(root.toLowerCase())
   const q = (s: string): string => `"${s}"`
+  // Microsoft.Unity.Analyzers, falls geladen (unitySetup): als Analysator mit eigener .globalconfig (-analyzerconfig, welche Regel rot,
+  // Vorschlag oder aus ist: UNT_* in zusatzwerkzeuge.ts).
+  const unt = await unitySetup($)
+  let untArgs: string[] = []
+  if (unt) {
+    const cfg = `${dir}\\unity_${tag}.globalconfig`
+    try {
+      await $.fs.write(cfg, ['is_global = true', ...unt.lines, ''].join('\n'))
+      untArgs = [q(`-analyzer:${unt.dll}`), q(`-analyzerconfig:${cfg}`)]
+    } catch {
+      return unchecked(what, t('Einstellungsdatei der Unity-Regeln nicht schreibbar', 'settings file for the Unity rules not writable'))
+    }
+  }
+  const geladen: Geladen = { ma: false, vs: false, unt: untArgs.length > 0 }
   // Eine Antwortdatei (@datei): Hunderte Verweise und Skripte passen nicht in eine Befehlszeile (Grenze 32767 Zeichen).
   // -langversion:9.0: Unity übersetzt mit C# 9; neuere Sprachmittel sind dort ein Fehler.
   const compile = (name: string, files: string[], extra: string[]): Promise<UnityRun> => {
@@ -2649,7 +2819,7 @@ async function checkUnityCs($: any, file: string, memo?: Map<string, Promise<Uni
     const rsp = `${dir}\\unity_${tag}_${name}.rsp`
     const args = [
       '-nologo', '-noconfig', '-nostdlib', '-unsafe+', '-fullpaths', '-utf8output', '-preferreduilang:en', '-langversion:9.0',
-      '-target:library', q(`-out:${dir}\\unity_${tag}_${name}.dll`), q(`-define:${defines}`),
+      '-target:library', q(`-out:${dir}\\unity_${tag}_${name}.dll`), q(`-define:${defines}`), ...untArgs,
       ...[...refs, ...extra].map(r => q(`-r:${r}`)), ...files.map(q),
     ]
     await $.fs.write(rsp, args.join('\r\n'))
@@ -2672,17 +2842,20 @@ async function checkUnityCs($: any, file: string, memo?: Map<string, Promise<Uni
     run = await compile('editor', editorFiles, [`${dir}\\unity_${tag}_laufzeit.dll`])
     if ('status' in run) return run
   }
-  const findings = parseCompiler(run.text)
-  if (run.exitCode !== 0 && findings.length === 0) {
+  const warnings = parseCompiler(run.text, undefined, 'warning')
+  const compilerErrors = parseCompiler(run.text)
+  if (run.exitCode !== 0 && compilerErrors.length === 0) {
     const m = /error\s+([A-Z]+\d+):\s*(.*)/.exec(run.text)
     return unchecked(what, m ? daten(`${m[1]} ${m[2]}`, 160) : t(`Übersetzer endete mit Code ${run.exitCode}`, `compiler exited with code ${run.exitCode}`))
   }
+  // Rote Unity-Regeln sind Warnungen des Übersetzers, die als Fehler gelten (wie CS4014 im Projektbau).
+  const findings = [...compilerErrors, ...warnings.filter(w => analysatorStufe(w.code, geladen) === 'fehler')]
   const mine = findings.filter(f => same(f.file, file))
   const missing = mine.filter(f => UNITY_MISSING_REF.test(f.code))
   if (missing.length > 0 && missing.length === mine.length) {
     return unchecked(what, t('Typ oder Namensraum unbekannt (Paket noch nicht von Unity übersetzt?): ', 'type or namespace unknown (package not yet built by Unity?): ') + daten(missing[0].text, 120))
   }
-  const hints = parseCompiler(run.text, undefined, 'warning').filter(w => CS_HINT.test(w.code) && !UNITY_NO_HINT.test(w.code))
+  const hints = warnings.filter(w => (CS_HINT.test(w.code) && !UNITY_NO_HINT.test(w.code)) || analysatorStufe(w.code, geladen) === 'hinweis')
   return withHints(verdict(what, findings, file), hints, file)
 }
 
@@ -3073,6 +3246,12 @@ async function checkTypeScript($: any, file: string, jsOnly = false): Promise<Ou
 // plugin: eslint-plugin-no-unsanitized ist geladen (Bauplan "höchstes Niveau" Stufe 2 Punkt 12; /waechter-werkzeuge install
 // nounsanitized). Er liegt im Werkzeugordner neben ESLint (werkzeuge.ts, exe "nounsanitized\index.js"), die Einstellungsdatei im
 // Ordner von ESLint: darum der feste Pfad "../nounsanitized/index.js", kein Pfad aus der Einstellung im Text.
+// Lückenliste 28.11.2026 (Welle 1, Luecken_JS_TS.txt): ESLint-Regeln aus "Possible Problems", die
+// js.configs.recommended nicht einschaltet (eslint.org/docs/latest/rules, ESLint 10.13.0). Gemessen an echten 26 JavaScript-Dateien:
+// 6 Meldungen, alle no-template-curly-in-string in einer Probedatei. Rot (ESLINT_ERRORS) sind davon no-self-compare und
+// no-unreachable-loop: beide sind beim Laufen sicher falsch (Vergleich mit sich selbst, Schleife läuft höchstens einmal).
+const ESLINT_MEHR = ['array-callback-return', 'no-self-compare', 'no-template-curly-in-string', 'require-atomic-updates', 'no-unmodified-loop-condition',
+  'no-constructor-return', 'no-promise-executor-return', 'no-unreachable-loop', 'no-useless-assignment']
 const eslintConfig = (plugin: boolean): string =>
   [
     "import js from '@eslint/js'",
@@ -3083,7 +3262,7 @@ const eslintConfig = (plugin: boolean): string =>
     '  {',
     ...(plugin ? ["    plugins: { 'no-unsanitized': noUnsanitized },"] : []),
     "    languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.browser, ...globals.node } },",
-    `    rules: { 'no-unused-vars': 'warn', 'no-undef': 'warn', 'prefer-const': 'warn', 'no-var': 'warn', eqeqeq: ['warn', 'smart']${plugin ? ", 'no-unsanitized/method': 'warn', 'no-unsanitized/property': 'warn'" : ''} },`,
+    `    rules: { 'no-unused-vars': 'warn', 'no-undef': 'warn', 'prefer-const': 'warn', 'no-var': 'warn', eqeqeq: ['warn', 'smart'], ${ESLINT_MEHR.map(r => `'${r}': 'warn'`).join(', ')}${plugin ? ", 'no-unsanitized/method': 'warn', 'no-unsanitized/property': 'warn'" : ''} },`,
     '  },',
     ']',
     '',
@@ -3103,7 +3282,7 @@ async function writeIfChanged($: any, path: string, text: string): Promise<void>
 }
 
 // Regeln, deren Meldung sicher ein Fehler beim Laufen ist (Konstante überschrieben, doppelter Schlüssel ...): ✖ statt Vorschlag.
-const ESLINT_ERRORS = /^(no-const-assign|no-dupe-keys|no-dupe-args|no-dupe-class-members|no-func-assign|no-import-assign|no-class-assign|no-obj-calls|no-new-native-nonconstructor|no-setter-return|no-unsafe-negation)$/
+const ESLINT_ERRORS = /^(no-const-assign|no-dupe-keys|no-dupe-args|no-dupe-class-members|no-func-assign|no-import-assign|no-class-assign|no-obj-calls|no-new-native-nonconstructor|no-setter-return|no-unsafe-negation|no-self-compare|no-unreachable-loop)$/
 // Unbekannte Namen: in einem Modul (import/export, .mjs) ein sicherer Laufzeitfehler, weil alles Fremde importiert sein muss. In einem
 // klassischen Skript kann der Name aus einem anderen <script> der Seite kommen (z. B. jQuery): dort nur ein Vorschlag.
 // Kommentare zählen nicht: ein auskommentierter import-Block macht aus einem Skript kein Modul. Entfernt werden nur Blockkommentare,
@@ -3152,6 +3331,53 @@ async function eslintCheck($: any, file: string): Promise<DeepCheck> {
   } catch {
     return { ...none, skipped: t('ESLint-Ausgabe nicht lesbar', 'ESLint output not readable') }
   }
+}
+
+// typescript-eslint (Lückenliste Welle 2, Rest; /waechter-werkzeuge install tseslint): nicht abgewartete Promise und Promise in einer
+// Bedingung mit Typinformation (Regeln und Stufen: TSE_* in zusatzwerkzeuge.ts). Nur .ts/.tsx/.mts/.cts (die Einstellungsdatei nennt nur
+// diese; .jsx prüft tsc mit). ESLint kommt aus dem Werkzeug eslint: typescript-eslint lädt es mit require("eslint"), und das findet es
+// über NODE_PATH (sonst nur in den Ordnern über typescript-eslint, gemessen 29.11.2026). Liegt über der Datei eine tsconfig.json, gilt
+// das Projekt (Typen der eingebundenen Dateien), sonst prüft der Projektdienst die Datei allein (CW_TSE_LOSE=1).
+const TSE_DATEI = /\.(?:ts|tsx|mts|cts)$/i
+
+async function tsconfigOben($: any, file: string): Promise<boolean> {
+  for (let dir = dirName(file), i = 0; dir.length >= 2 && i < 64; dir = dirName(dir), i++) {
+    try {
+      if (await $.fs.exists(`${dir}\\tsconfig.json`)) return true
+    } catch {
+      // nicht lesbar: weiter oben suchen
+    }
+    if (dirName(dir) === dir) break
+  }
+  return false
+}
+
+async function tseslintCheck($: any, file: string): Promise<DeepCheck> {
+  const none = { errors: [] as Finding[], hints: [] as Finding[] }
+  if (!TSE_DATEI.test(file) || !(await toolPath($, 'tseslint'))) return none
+  const eslint = await toolPath($, 'eslint')
+  const node = await findTool($, 'node', 'node', EXTERNAL.js?.places)
+  const ESLINT_JS = /\\node_modules\\eslint\\bin\\eslint\.js$/i
+  if (!eslint || !node || !ESLINT_JS.test(eslint)) return { ...none, skipped: t('typescript-eslint: ESLint oder Node.js fehlt', 'typescript-eslint: ESLint or Node.js missing') }
+  const eslintDir = eslint.replace(ESLINT_JS, '')
+  const config = `${eslintDir}\\code-waechter.tseslint.config.mjs`
+  try {
+    await writeIfChanged($, config, TSESLINT_KONFIG)
+  } catch {
+    return { ...none, skipped: t('typescript-eslint: Einstellungsdatei nicht schreibbar', 'typescript-eslint: config file not writable') }
+  }
+  const lose = !(await tsconfigOben($, file))
+  // Arbeitsordner = Ordner der Datei: ESLint prüft mit -c nur Dateien unterhalb des Arbeitsordners (wie eslintCheck).
+  const r = await sh($, tseslintArgs(node, eslint, config, file), {
+    cwd: dirName(file),
+    env: { NODE_PATH: `${eslintDir}\\node_modules`, CW_TSE_LOSE: lose ? '1' : '0' },
+    timeoutMs: 120000,
+  })
+  if (!r.ok) return { ...none, skipped: t('typescript-eslint lief nicht: ', 'typescript-eslint did not run: ') + r.reason }
+  if (r.truncated) return { ...none, skipped: `typescript-eslint: ${TRUNCATED()}` }
+  const z = tseslintAuswerten(r.stdout, r.exitCode, file, same)
+  if (!z) return { ...none, skipped: t(`typescript-eslint lief nicht durch (Code ${r.exitCode})`, `typescript-eslint did not complete (code ${r.exitCode})`) }
+  return { errors: z.fehler, hints: z.hinweise, ...(z.grenze ? { skipped: z.grenze } : {}) }
 }
 
 // Ist eine Zeile einer PHP-Datei innerhalb einer Funktion oder Methode? Grob, aber ohne Texte und Kommentare mitzuzählen.
@@ -4386,9 +4612,10 @@ async function syntaxOf($: any, kind: Kind, file: string): Promise<Outcome> {
 // als Vorschläge. Ein Muster-Fund ist immer ein Fehler; ohne lesbare Datei gibt es kein ✔.
 async function checkLang($: any, kind: Kind, file: string): Promise<Outcome> {
   let syntax = await syntaxOf($, kind, file)
-  if (syntax.status === 'ok' && (kind === 'js' || kind === 'php')) {
-    const deeper = kind === 'js' ? await eslintCheck($, file) : await phpstanCheck($, file)
-    syntax = deeper.errors.length > 0 ? { status: 'fehler', what: `${syntax.what}, ${kind === 'js' ? 'ESLint' : 'PHPStan'}`, mine: uniqueFindings(deeper.errors), others: [] } : withHints(syntax, deeper.hints, file)
+  if (syntax.status === 'ok' && (kind === 'js' || kind === 'php' || kind === 'ts')) {
+    const deeper = kind === 'js' ? await eslintCheck($, file) : kind === 'ts' ? await tseslintCheck($, file) : await phpstanCheck($, file)
+    const name = kind === 'js' ? 'ESLint' : kind === 'ts' ? 'typescript-eslint' : 'PHPStan'
+    syntax = deeper.errors.length > 0 ? { status: 'fehler', what: `${syntax.what}, ${name}`, mine: uniqueFindings(deeper.errors), others: [] } : withHints(syntax, deeper.hints, file)
     // Zusatzprüfung geladen, aber nicht durchgelaufen: beim ✔ offen als Grenze nennen.
     if (deeper.skipped && syntax.status === 'ok') syntax = { ...syntax, limit: syntax.limit ? `${syntax.limit}; ${deeper.skipped}` : deeper.skipped }
   }
@@ -4519,8 +4746,10 @@ async function runKind($: any, kind: Kind, file: string): Promise<Outcome> {
 
 async function checkFile($: any, file: string, kinds: Kind[]): Promise<Outcome> {
   const out = await checkKinds($, file, kinds)
+  // Doppelter Code (jscpd, falls geladen) nur bei einem sauberen Ergebnis, nur als Vorschlag.
+  const mitDoppel = out.status === 'ok' && DOPPEL_DATEI.test(file) ? zusatzDazu(out, 'jscpd', await jscpdLauf($, file), file) : out
   // Zugangsdaten und Konfliktmarken in jeder Dateiart, auch in großen Dateien (readText liest sie in Stücken).
-  return withUniversal($, file, out)
+  return withUniversal($, file, mitDoppel)
 }
 
 // Mehrere Prüfungen derselben Datei (z. B. XAML: erst XML, dann Projekt). Hört beim ersten Fehler oder Nicht-Prüfen auf.
@@ -4954,6 +5183,21 @@ async function osvOrt($: any): Promise<string | undefined> {
   return undefined
 }
 
+// Semgrep (semgrep.ts): pipx legt semgrep.exe nach %USERPROFILE%\.local\bin (gemessen 28.11.2026, Semgrep 1.186.0); der Suchpfad der
+// App gilt erst nach ihrem Neustart, darum dieser Ort direkt.
+async function semgrepOrt($: any): Promise<string | undefined> {
+  const imPfad = await resolveExe($, 'semgrep')
+  if (imPfad) return imPfad
+  const o = `${String((await $.env.get('USERPROFILE')) ?? '')}\\.local\\bin\\semgrep.exe`
+  if (!isAbsolute(o)) return undefined
+  try {
+    if (await $.fs.exists(o)) return o
+  } catch {
+    // nicht lesbar: Semgrep gilt als fehlend (offene Lücke bei jeder Datei)
+  }
+  return undefined
+}
+
 // C/C++-Analyse (c_analyse.ts): cl.exe und die Kopfdatei-Ordner wie bei der Übersetzungsprüfung, clang-tidy aus demselben Visual Studio.
 async function cWerkzeuge($: any): Promise<CWerkzeuge> {
   clCache = clCache ?? discoverCl($)
@@ -4996,6 +5240,7 @@ const scannerUmgebung = ($: any, kennung: string): Umgebung => ({
   jetzt: () => $.clock.now(),
   cAnalyse: () => cWerkzeuge($),
   osv: () => osvOrt($),
+  semgrep: () => semgrepOrt($),
 })
 
 async function berichtZeit($: any): Promise<string> {
@@ -5553,7 +5798,7 @@ const SCAN_SKIP_DIR = /^(__pycache__|\.idea|\.vscode-test)$/i
 // Anderswo können es Quellordner sein; sie werden geprüft.
 const UNITY_SKIP_DIR = /^(Temp|Logs)$/i
 // Ordner mit dieser Markierungsdatei lässt der Scan samt Unterordnern aus: heruntergeladene Programme (z. B. SteamCMD, ein
-// Spielserver), Kopien fremder Spieldateien, Arbeitsordner von Prüfwerkzeugen. Fremde Dateien werden so nicht mehr
+// Spielserver), Kopien fremder Spieldateien, Arbeitsordner von Prüfprogrammen. Fremde Dateien werden so nicht mehr
 // gemeldet. Der Bericht nennt jeden ausgelassenen Ordner, damit nichts still wegfällt.
 const SCAN_MARKER = /^\.code-waechter-auslassen$|^\.code-guard-skip$/i
 

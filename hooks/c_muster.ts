@@ -1,0 +1,811 @@
+// Weitere C/C++-Muster (Bauauftrag Welle 1 vom 28.11.2026, freigegeben von der Benutzer: "Beides ja"; Lückenliste
+// Luecken_C_Cpp.txt, Einträge L04, L05, L07, L08, L10). Gilt für .c .cpp .cc .cxx .h .hpp .hxx .inl.
+// Ergänzt C-UEBERLAUF und C-FORMAT aus sicherheit.ts mit eigenen Codes; was C-UEBERLAUF schon meldet (gets, strcpy, strcat, sprintf,
+// vsprintf, wcscpy, wcscat, _mbscpy, _mbscat, _tcscpy, _tcscat, lstrcpy(A/W), lstrcat(A/W), StrCpy(A/W), StrCat(A/W)), meldet diese
+// Datei nicht noch einmal.
+//
+//   C-UEBERLAUF2        Fehler   scanf, sscanf, fscanf (auch w-, _t- und v-Fassungen) mit %s, %S oder %[ ohne Breite: liest
+//                                beliebig viel in einen Puffer fester Grösse. Quellen: SEI CERT STR31-C; Microsoft "Banned
+//                                Functions" (Warnung C28719, learn.microsoft.com/windows-hardware/drivers/devtest/28719-banned-api-
+//                                usage-use-updated-function-replacement: _tscanf "No bounds checking for outputs"). %*s (nichts
+//                                gespeichert) und %20s bleiben still.
+//                       Hinweis  strncpy, wcsncpy, _tcsncpy: schreibt keine Endnull, wenn die Quelle so lang ist wie die Grenze
+//                                (C28719: strncpy "Limited error detection"). Still, wenn die Funktion danach ziel[...] = 0 setzt.
+//   C-PROCESS-START     Fehler   system, _wsystem, _tsystem, popen, _popen, _wpopen, _tpopen, WinExec, ShellExecute(A/W),
+//                                ShellExecuteEx(A/W), CreateProcess(A/W) mit einem Befehl, der kein fester Text ist: mit +
+//                                zusammengesetzt, std::format/to_string, ein Puffer, den sprintf & Co. mit Werten füllt, ein Parameter
+//                                der Funktion oder eine Variable, die daraus gefüllt wird. CWE-78; CERT ENV33-C (system), WIN02-C.
+//                       Hinweis  derselbe Aufruf mit festem Text oder einem Wert, dessen Herkunft die Regel nicht sieht.
+//   C-HANDLE-VERGLEICH  Fehler   Ergebnis von CreateFile(A/W) oder FindFirstFile(A/W/Ex) wird mit NULL, nullptr oder 0 verglichen
+//                                (auch !h und if (h)). Laut Microsoft-Doku (CreateFileW und FindFirstFileW, Abschnitt "Return value",
+//                                gelesen 28.11.2026) ist die Rückgabe bei Fehler INVALID_HANDLE_VALUE - die Prüfung greift nie.
+//   C-RUECKGABE         Fehler   p = realloc(p, n): schlägt realloc fehl, kommt NULL zurück, der alte Block bleibt bestehen und ist
+//                                verloren (Microsoft C6308 REALLOCLEAK, learn.microsoft.com/cpp/code-quality/c6308, gelesen 28.11.2026).
+//                       Hinweis  Rückgabe von malloc, calloc, realloc wird in derselben Funktion verwendet, bevor sie auf NULL geprüft
+//                                ist (CERT ERR33-C, MEM32-C nicht nachgeschlagen: nur ERR33-C aus der Lückenliste). Rückgabe an den
+//                                Aufrufer (return p) und free(p) zählen nicht als Verwendung.
+//   C-HANDLE-LECK       Hinweis  CreateFile(A/W), OpenProcess, RegOpenKeyEx(A/W), CreateEvent(A/W/Ex) in eine lokale Variable, aber
+//                                kein CloseHandle bzw. RegCloseKey dieser Variable in derselben Funktion. Still, wenn der Handle
+//                                zurückgegeben, weitergegeben (= h, std::move, reset, Attach) oder direkt in ein Feld, ein Argument
+//                                oder eine Hülle geschrieben wird. CERT FIO42-C; Microsoft C6335 (nur Prozess-Handles).
+//   C-GROESSE-RECHNUNG  Hinweis  malloc(a * b) oder new T[a * b], wenn ein Faktor keine Konstante ist und die Funktion vorher keine
+//                                Überlaufprüfung macht (Vergleich mit einer Division, SIZE_MAX, numeric_limits, SizeTMult,
+//                                __builtin_mul_overflow ...). CWE-190; CERT INT30-C; Microsoft C26831.
+//
+// Kommentare, der Inhalt von Zeichenketten und Zeichen (auch R"(...)") und Code in #if 0 zählen nie. Bewusste Stellen:
+// "code-waechter:ok SICHERHEIT" in der Zeile des Fundes (wie C-UEBERLAUF/C-FORMAT).
+// Die Regeln sehen nur eine Funktion auf einmal und folgen keinem Aufruf in eine andere Funktion.
+// Messung 28.11.2026 an allen C/C++-Dateien der Ordner aus dem Bauauftrag: 105'735 Dateien, alle im NIST-Prüfsatz
+// Code-Waechter\Juliet (eigene C/C++-Dateien gibt es dort keine); 12,5 s für alle. Rot nur C-RUECKGABE (391, jede ein echtes
+// p = realloc(p, n), dessen alter Wert nicht sichtbar NULL ist); C-UEBERLAUF2-, C-PROCESS-START- und C-HANDLE-VERGLEICH-Rot: 0.
+
+import { t } from './i18n'
+import { OK_SICHER, zeileVon } from './sicherheit'
+import type { SFund } from './sicherheit'
+
+export const CMUSTER_DATEI = /\.(?:c|cpp|cc|cxx|h|hpp|hxx|inl)$/i
+
+// ---- Bereinigen: Kommentare, Inhalt von Zeichenketten/Zeichen und #if-0-Blöcke durch Leerzeichen ersetzen. Anführungszeichen,
+// Zeilen und Längen bleiben: jede Stelle im bereinigten Text ist dieselbe Stelle im Original.
+export function cmBereinigt(text: string): string {
+  const o = text.split('')
+  const leer = (a: number, b: number) => {
+    for (let k = a; k < b && k < o.length; k++) if (o[k] !== '\n' && o[k] !== '\r') o[k] = ' '
+  }
+  let i = 0
+  while (i < text.length) {
+    const c = text[i]
+    const d = text[i + 1]
+    if (c === '/' && d === '/') {
+      const e = text.indexOf('\n', i)
+      const s = e === -1 ? text.length : e
+      leer(i, s)
+      i = s
+    } else if (c === '/' && d === '*') {
+      const e = text.indexOf('*/', i + 2)
+      const s = e === -1 ? text.length : e + 2
+      leer(i, s)
+      i = s
+    } else if (c === '"' && text[i - 1] === 'R' && !/[\w]/.test(text[i - 2] ?? '') || c === '"' && text[i - 1] === 'R' && /^(?:u8|[LuU])$/.test(vorWort(text, i - 1))) {
+      // roher Text R"trenn(...)trenn"
+      const auf = text.indexOf('(', i + 1)
+      const trenn = auf === -1 ? '' : text.slice(i + 1, auf)
+      if (auf === -1 || trenn.length > 16 || /[\s\\)]/.test(trenn)) {
+        i++
+        continue
+      }
+      const zu = text.indexOf(`)${trenn}"`, auf + 1)
+      const s = zu === -1 ? text.length : zu + trenn.length + 1
+      leer(i + 1, s)
+      i = s + 1
+    } else if (c === "'" && ziffernTrenner(text, i)) {
+      i++
+    } else if (c === '"' || c === "'") {
+      let k = i + 1
+      while (k < text.length && text[k] !== c && text[k] !== '\n') k += text[k] === '\\' ? 2 : 1
+      leer(i + 1, k)
+      i = k + 1
+    } else i++
+  }
+  return ohneIf0(o.join(''))
+}
+
+// Das Wort direkt vor einer Stelle (für die Vorsilben u8R, LR, uR, UR).
+function vorWort(text: string, bis: number): string {
+  let k = bis
+  while (k > 0 && /\w/.test(text[k - 1] ?? '')) k--
+  return text.slice(k, bis)
+}
+
+// 1'000'000 (C++14): das ' gehört zu einer Zahl, wenn das Wort davor mit einer Ziffer beginnt.
+function ziffernTrenner(text: string, i: number): boolean {
+  if (!/[0-9a-fA-F]/.test(text[i - 1] ?? '') || !/[0-9a-fA-F]/.test(text[i + 1] ?? '')) return false
+  let k = i
+  while (k > 0 && /[\w']/.test(text[k - 1] ?? '')) k--
+  return /[0-9]/.test(text[k] ?? '')
+}
+
+// #if 0 ... (#else | #elif | #endif) leeren, verschachtelte #if mitgezählt. Der #else-Zweig bleibt.
+function ohneIf0(code: string): string {
+  const zeilen = code.split('\n')
+  let tot = 0 // Tiefe innerhalb eines #if 0; 0 = lebendiger Code
+  for (let n = 0; n < zeilen.length; n++) {
+    const z = zeilen[n] ?? ''
+    const p = /^\s*#\s*(\w+)(.*)$/.exec(z)
+    const wort = p?.[1] ?? ''
+    if (tot === 0) {
+      if (wort === 'if' && /^\s*\(?\s*0\s*\)?\s*$/.test(p?.[2] ?? '')) tot = 1
+      continue
+    }
+    if (wort === 'if' || wort === 'ifdef' || wort === 'ifndef') tot++
+    else if (wort === 'endif') tot--
+    else if ((wort === 'else' || wort === 'elif') && tot === 1) {
+      tot = 0
+      continue
+    }
+    if (tot > 0 || wort === 'endif') zeilen[n] = z.replace(/[^\r]/g, ' ')
+  }
+  return zeilen.join('\n')
+}
+
+// ---- Klammerpaare ( ) [ ] { } des bereinigten Texts; -1, wenn keine passende Klammer da ist.
+function klammerPaare(code: string): Int32Array {
+  const paar = new Int32Array(code.length).fill(-1)
+  const stapel: number[] = []
+  const gegen: Record<string, string> = { ')': '(', ']': '[', '}': '{' }
+  for (let k = 0; k < code.length; k++) {
+    const c = code[k] ?? ''
+    if (c === '(' || c === '[' || c === '{') stapel.push(k)
+    else if (c === ')' || c === ']' || c === '}') {
+      // Bis zur passenden Öffnung zurück; fehlt sie (Makro-Tricks), bleibt die Klammer ohne Paar.
+      let s = stapel.length - 1
+      while (s >= 0 && code[stapel[s] ?? 0] !== gegen[c]) s--
+      if (s < 0) continue
+      const auf = stapel[s] ?? 0
+      stapel.length = s
+      paar[auf] = k
+      paar[k] = auf
+    }
+  }
+  return paar
+}
+
+type Arg = { t: string; at: number }
+
+// Argumente eines Aufrufs ab der öffnenden Klammer, mit Stelle (cArgumente aus sicherheit.ts liefert keine Stellen).
+function argumente(code: string, paar: Int32Array, offen: number): Arg[] {
+  const zu = paar[offen] ?? -1
+  if (zu < 0) return []
+  const out: Arg[] = []
+  let start = offen + 1
+  for (let k = offen + 1; k < zu; k++) {
+    const c = code[k]
+    if ((c === '(' || c === '[' || c === '{') && (paar[k] ?? -1) > k) k = paar[k] ?? k
+    else if (c === ',') {
+      out.push({ t: code.slice(start, k), at: start })
+      start = k + 1
+    }
+  }
+  const letzter = code.slice(start, zu)
+  if (out.length > 0 || letzter.trim() !== '') out.push({ t: letzter, at: start })
+  return out
+}
+
+// ---- Funktionen: Körper { ... } mit Namen und Parametern.
+type Fn = { start: number; ende: number; params: Set<string> }
+
+const KEIN_NAME = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof', 'decltype', 'alignas', 'alignof',
+  '__declspec', 'defined', 'typeid', 'static_assert', 'noexcept', 'throw', '__attribute__'])
+const NACHSATZ = new Set(['const', 'override', 'final', 'mutable', 'volatile', 'noexcept'])
+
+const vor = (code: string, k: number): number => {
+  let j = k
+  while (j >= 0 && /\s/.test(code[j] ?? '')) j--
+  return j
+}
+
+// Bezeichner (mit :: und ~), der an Stelle j endet: [Anfang, Wort]; Anfang = j + 1 und Wort leer, wenn keiner da ist.
+function wortBis(code: string, j: number): [number, string] {
+  let k = j
+  while (k >= 0 && /[\w:~]/.test(code[k] ?? '')) k--
+  return [k + 1, code.slice(k + 1, j + 1)]
+}
+
+function funktionen(code: string, paar: Int32Array): Fn[] {
+  const out: Fn[] = []
+  for (let k = 0; k < code.length; k++) {
+    if (code[k] !== '{') continue
+    const ende = paar[k] ?? -1
+    if (ende < 0) continue
+    const kopf = kopfVor(code, paar, k)
+    if (!kopf) continue
+    out.push({ start: k, ende, params: parameterNamen(code.slice(kopf + 1, paar[kopf] ?? kopf)) })
+  }
+  return out
+}
+
+// Öffnende Klammer der Parameterliste vor einem Körper-{, oder undefined (kein Funktionskörper: if, struct, Initialisierer ...).
+function kopfVor(code: string, paar: Int32Array, auf: number): number | undefined {
+  const nachsatz = (von: number): number => {
+    let j = vor(code, von)
+    for (let n = 0; n < 8; n++) {
+      if (code[j] === ')') {
+        const o = paar[j] ?? -1
+        const [ws, w] = wortBis(code, vor(code, o - 1))
+        if (o >= 0 && (w === 'noexcept' || w === 'throw')) {
+          j = vor(code, ws - 1)
+          continue
+        }
+        return j
+      }
+      if (code[j] === '&') {
+        j = vor(code, j - 1)
+        continue
+      }
+      const [ws, w] = wortBis(code, j)
+      if (NACHSATZ.has(w)) {
+        j = vor(code, ws - 1)
+        continue
+      }
+      return j
+    }
+    return j
+  }
+  let j = nachsatz(auf - 1)
+  for (let n = 0; n < 64; n++) {
+    if (code[j] !== ')' && code[j] !== '}') return undefined
+    const o = paar[j] ?? -1
+    if (o < 0) return undefined
+    const vorO = vor(code, o - 1)
+    if (code[j] === ')' && code[vorO] === ']') return o // Lambda [..](..) {
+    const [ws, name] = wortBis(code, vorO)
+    if (name === '' || /^\d/.test(name)) return undefined
+    const davor = vor(code, ws - 1)
+    // Initialisierungsliste eines Konstruktors: X(int a) : m(a), n{0} { ... }
+    if (code[davor] === ',') {
+      j = vor(code, davor - 1)
+      continue
+    }
+    if (code[davor] === ':' && code[davor - 1] !== ':' && !/^(?:public|private|protected)$/.test(wortBis(code, vor(code, davor - 1))[1])) {
+      j = nachsatz(davor - 1)
+      continue
+    }
+    if (code[j] !== ')') return undefined
+    const letzter = name.split('::').pop() ?? name
+    if (KEIN_NAME.has(letzter)) return undefined
+    return o
+  }
+  return undefined
+}
+
+function parameterNamen(liste: string): Set<string> {
+  const namen = new Set<string>()
+  let tiefe = 0
+  let start = 0
+  const teile: string[] = []
+  for (let k = 0; k < liste.length; k++) {
+    const c = liste[k]
+    if (c === '(' || c === '[' || c === '{' || c === '<') tiefe++
+    else if (c === ')' || c === ']' || c === '}' || c === '>') tiefe--
+    else if (c === ',' && tiefe === 0) {
+      teile.push(liste.slice(start, k))
+      start = k + 1
+    }
+  }
+  teile.push(liste.slice(start))
+  for (const teil of teile) {
+    const ohne = teil.replace(/=[\s\S]*$/, '').replace(/\[[^\]]*\]/g, '').trim()
+    const m = /([A-Za-z_]\w*)\s*$/.exec(ohne)
+    // Ein einzelnes Wort ist ein Typ ohne Namen (void, int); ein Name braucht einen Typ davor.
+    if (m?.[1] && ohne.slice(0, m.index).trim() !== '' && m[1] !== 'void') namen.add(m[1])
+  }
+  return namen
+}
+
+function fnBei(fns: Fn[], at: number): Fn | undefined {
+  let best: Fn | undefined
+  for (const f of fns) if (f.start < at && at < f.ende && (!best || f.start > best.start)) best = f
+  return best
+}
+
+// Ein freier Aufruf: nicht obj.f(, obj->f(, Teil eines Namens oder ns::f( (ausser ::f und std::f).
+function freierAufruf(code: string, at: number): boolean {
+  const c = code[at - 1] ?? ''
+  if (/[\w.$]/.test(c)) return false
+  if (c === '>' && code[at - 2] === '-') return false
+  if (c === ':' && code[at - 2] === ':') {
+    const [, w] = wortBis(code, at - 3)
+    return w === '' || w === 'std'
+  }
+  return true
+}
+
+const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// ---- Herkunft eines Ausdrucks
+type Herkunft = { art: 'fest' | 'zusammen' | 'parameter' | 'puffer' | 'unbekannt'; name?: string }
+const DYNAMISCH = new Set(['zusammen', 'parameter', 'puffer'])
+
+const LITERAL = /^(?:(?:(?:L|u8|u|U)?R?"[^"]*"|(?:_T|TEXT|__T|_TEXT)\s*\(\s*(?:L|u8)?"[^"]*"\s*\))\s*)+$/
+const GROESSE = /^(?:\d[\w.']*|sizeof\b[\s\S]*|_countof\b[\s\S]*|ARRAYSIZE\b[\s\S]*|(?:std::)?size\s*\([\s\S]*|[A-Z][A-Z0-9_]*)$/
+
+// Hüllen weg: (x), C-Casts, *_cast<..>(x), .c_str(), .data(), .str(), &x[0], GetBuffer() ...
+function schaelen(a: string): string {
+  let s = a.trim()
+  for (let n = 0; n < 12; n++) {
+    const vorher = s
+    s = s.replace(/^\(\s*(?:const\s+)?[A-Za-z_][\w\s:]*(?:<[^<>]*>)?[\s*&]*\)\s*(?=[\w(&*])/, '').trim()
+    s = s.replace(/^(?:const_cast|static_cast|reinterpret_cast)\s*<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*\(([\s\S]*)\)$/, '$1').trim()
+    s = s.replace(/\s*(?:\.|->)\s*(?:c_str|data|str|GetBuffer|GetString|get)\s*\(\s*\)$/, '').trim()
+    s = s.replace(/^&\s*([A-Za-z_]\w*)\s*\[\s*0\s*\]$/, '$1').trim()
+    if (/^\(([\s\S]*)\)$/.test(s) && klammerAussen(s)) s = s.slice(1, -1).trim()
+    if (s === vorher) break
+  }
+  return s
+}
+
+// Umschliesst die erste Klammer den ganzen Text? "(a)+(b)" nein, "((a)+b)" ja.
+function klammerAussen(s: string): boolean {
+  let tiefe = 0
+  for (let k = 0; k < s.length; k++) {
+    if (s[k] === '(') tiefe++
+    else if (s[k] === ')') {
+      tiefe--
+      if (tiefe === 0 && k < s.length - 1) return false
+    }
+  }
+  return true
+}
+
+// Ein + auf oberster Ebene (nicht ++, nicht +=).
+function plusOben(s: string): boolean {
+  let tiefe = 0
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k]
+    if (c === '(' || c === '[' || c === '{') tiefe++
+    else if (c === ')' || c === ']' || c === '}') tiefe--
+    else if (c === '+' && tiefe === 0 && s[k + 1] !== '+' && s[k - 1] !== '+' && s[k + 1] !== '=') return true
+  }
+  return false
+}
+
+// Funktionen, die ihren ersten Argument-Puffer mit Text füllen; format: die übrigen Argumente sind Werte für ein Format.
+const SCHREIBER: Record<string, 'format' | 'kopie' | 'anhang'> = {}
+for (const f of ['sprintf', 'swprintf', '_stprintf', '_swprintf', 'snprintf', '_snprintf', '_snwprintf', '_sntprintf', 'sprintf_s',
+  'swprintf_s', '_stprintf_s', '_snprintf_s', '_snwprintf_s', '_sntprintf_s', 'wsprintf', 'wsprintfA', 'wsprintfW', 'StringCchPrintf',
+  'StringCchPrintfA', 'StringCchPrintfW', 'StringCbPrintf', 'StringCbPrintfA', 'StringCbPrintfW', 'StringCchPrintfEx', 'StringCchPrintfExA',
+  'StringCchPrintfExW', 'StringCbPrintfEx', 'StringCbPrintfExA', 'StringCbPrintfExW', 'vsprintf', 'vswprintf', 'vsnprintf', '_vsnprintf',
+  '_vsnwprintf', 'vsprintf_s', 'vswprintf_s']) SCHREIBER[f] = 'format'
+for (const f of ['strcpy', 'wcscpy', '_tcscpy', 'strcpy_s', 'wcscpy_s', '_tcscpy_s', 'strncpy', 'wcsncpy', '_tcsncpy', 'strncpy_s',
+  'wcsncpy_s', '_tcsncpy_s', 'lstrcpy', 'lstrcpyA', 'lstrcpyW', 'lstrcpyn', 'lstrcpynA', 'lstrcpynW', 'StringCchCopy', 'StringCchCopyA',
+  'StringCchCopyW', 'StringCbCopy', 'StringCbCopyA', 'StringCbCopyW', 'StrCpy', 'StrCpyW', 'StrCpyA']) SCHREIBER[f] = 'kopie'
+for (const f of ['strcat', 'wcscat', '_tcscat', 'strcat_s', 'wcscat_s', '_tcscat_s', 'strncat', 'wcsncat', 'strncat_s', 'wcsncat_s',
+  'lstrcat', 'lstrcatA', 'lstrcatW', 'StringCchCat', 'StringCchCatA', 'StringCchCatW', 'StringCbCat', 'StringCbCatA', 'StringCbCatW',
+  'StrCat', 'StrCatW', 'StrCatA', 'PathAppend', 'PathAppendA', 'PathAppendW', 'PathCombine', 'PathCombineA', 'PathCombineW',
+  'PathCchAppend', 'PathCchCombine']) SCHREIBER[f] = 'anhang'
+const SCHREIBER_RE = new RegExp(`\\b(${Object.keys(SCHREIBER).join('|')})\\s*\\(`, 'g')
+
+type Kontext = { code: string; paar: Int32Array; fns: Fn[] }
+
+function herkunft(ausdruck: string, ctx: Kontext, at: number, tiefe = 0): Herkunft {
+  const a = schaelen(ausdruck)
+  if (a === '' || /^(?:NULL|nullptr|0)$/.test(a)) return { art: 'fest' }
+  if (LITERAL.test(a)) return { art: 'fest' }
+  if (plusOben(a)) return { art: 'zusammen' }
+  if (/\b(?:std::)?(?:format|to_string|to_wstring)\s*\(|\bfmt::format\s*\(/.test(a)) return { art: 'zusammen' }
+  if (!/^[A-Za-z_]\w*$/.test(a)) return { art: 'unbekannt' }
+  const fn = fnBei(ctx.fns, at)
+  if (!fn) return { art: 'unbekannt' }
+  if (fn.params.has(a)) return { art: 'parameter', name: a }
+  if (tiefe >= 3) return { art: 'unbekannt' }
+  const koerper = ctx.code.slice(fn.start, at)
+  const basis = fn.start
+  let gesehen = false
+  // Schreiber, die den Puffer füllen
+  for (const m of koerper.matchAll(SCHREIBER_RE)) {
+    const pos = basis + (m.index ?? 0)
+    if (!freierAufruf(ctx.code, pos)) continue
+    const args = argumente(ctx.code, ctx.paar, pos + m[0].length - 1)
+    if (schaelen(args[0]?.t ?? '') !== a) continue
+    gesehen = true
+    const art = SCHREIBER[m[1] ?? '']
+    for (const r of args.slice(1)) {
+      const s = schaelen(r.t)
+      if (s === '' || LITERAL.test(s) || GROESSE.test(s) || /^(?:NULL|nullptr)$/.test(s)) continue
+      if (art === 'format' || art === 'anhang') return { art: 'puffer', name: a }
+      const h = herkunft(r.t, ctx, r.at, tiefe + 1)
+      if (DYNAMISCH.has(h.art)) return h
+    }
+  }
+  const n = esc(a)
+  if (new RegExp(`(?<![\\w.>])${n}\\s*(?:\\+=|<<)|(?<![\\w.>])${n}\\s*\\.\\s*(?:append|insert|replace|Format|AppendFormat|Append)\\s*\\(`).test(koerper)) return { art: 'zusammen' }
+  // Zuweisungen und Anfangswerte: a = x;  T a = x;  T a(x);  T a{x};
+  const zuw = new RegExp(`(?<![\\w.>])${n}\\s*(?:\\[[^\\]]*\\])?\\s*(?:=(?!=)|(?=[({]))`, 'g')
+  for (const m of koerper.matchAll(zuw)) {
+    const pos = basis + (m.index ?? 0) + m[0].length
+    let wert: Arg | undefined
+    if (ctx.code[pos] === '(' || ctx.code[pos] === '{') {
+      // T a(x) ist eine Erklärung nur mit einem Typ davor (sonst ist es ein Aufruf a(x))
+      const [, typ] = wortBis(ctx.code, vor(ctx.code, basis + (m.index ?? 0) - 1))
+      if (typ === '' || KEIN_NAME.has(typ) || typ === 'return') continue
+      const args = argumente(ctx.code, ctx.paar, pos)
+      wert = args[0] ? { t: args.map(x => x.t).join(','), at: args[0].at } : undefined
+    } else {
+      let k = pos
+      let tf = 0
+      while (k < ctx.code.length) {
+        const c = ctx.code[k]
+        if (c === '(' || c === '[' || c === '{') tf++
+        else if (c === ')' || c === ']' || c === '}') {
+          if (tf === 0) break
+          tf--
+        } else if ((c === ';' || c === ',') && tf === 0) break
+        k++
+      }
+      wert = { t: ctx.code.slice(pos, k), at: pos }
+    }
+    if (!wert) continue
+    gesehen = true
+    const w = wert.t.trim()
+    if (/^\{[\s\S]*\}$/.test(w)) {
+      const innen = w.slice(1, -1).trim()
+      if (innen === '' || LITERAL.test(innen) || /^0$/.test(innen)) continue
+    }
+    const h = herkunft(wert.t, ctx, wert.at, tiefe + 1)
+    if (DYNAMISCH.has(h.art)) return h.art === 'parameter' ? h : { art: h.art, name: h.name ?? a }
+    if (h.art === 'unbekannt') return { art: 'unbekannt' }
+  }
+  return gesehen ? { art: 'fest' } : { art: 'unbekannt' }
+}
+
+// ---- Die Regeln
+
+const SCANF: Record<string, number> = { scanf: 0, wscanf: 0, _tscanf: 0, vscanf: 0, vwscanf: 0, sscanf: 1, swscanf: 1, _stscanf: 1,
+  fscanf: 1, fwscanf: 1, _ftscanf: 1, vsscanf: 1, vswscanf: 1, vfscanf: 1, vfwscanf: 1 }
+const SCANF_RE = new RegExp(`\\b(${Object.keys(SCANF).join('|')})\\s*\\(`, 'g')
+const STRNCPY_RE = /\b(strncpy|wcsncpy|_tcsncpy)\s*\(/g
+
+// Erste Umwandlung %s, %S oder %[ ohne Breite und ohne * im Format; undefined, wenn keine da ist.
+function scanfOhneBreite(fmt: string): string | undefined {
+  for (let k = 0; k < fmt.length; k++) {
+    if (fmt[k] !== '%') continue
+    if (fmt[k + 1] === '%') {
+      k++
+      continue
+    }
+    const m = /^%(\*?)(\d*)(hh|h|ll|l|L|w|I64|I32|I|j|z|t)?([A-Za-z[])/.exec(fmt.slice(k))
+    if (!m) continue
+    const umw = m[4] ?? ''
+    if ((umw === 's' || umw === 'S' || umw === '[') && m[1] === '' && m[2] === '') return m[0]
+    k += m[0].length - 1
+  }
+  return undefined
+}
+
+// Inhalt aller Zeichenketten eines Arguments aus dem Original (der bereinigte Text hat dort Leerzeichen).
+function literalInhalt(code: string, text: string, arg: Arg): string | undefined {
+  if (!LITERAL.test(arg.t.trim())) return undefined
+  let out = ''
+  let offen = -1
+  for (let k = arg.at; k < arg.at + arg.t.length; k++) {
+    if (code[k] !== '"') continue
+    if (offen < 0) offen = k
+    else {
+      out += text.slice(offen + 1, k)
+      offen = -1
+    }
+  }
+  return out
+}
+
+const PROZESS: Record<string, number[]> = { system: [0], _wsystem: [0], _tsystem: [0], popen: [0], _popen: [0], _wpopen: [0],
+  _tpopen: [0], WinExec: [0], ShellExecute: [2, 3], ShellExecuteA: [2, 3], ShellExecuteW: [2, 3], CreateProcess: [0, 1],
+  CreateProcessA: [0, 1], CreateProcessW: [0, 1], ShellExecuteEx: [], ShellExecuteExA: [], ShellExecuteExW: [] }
+const PROZESS_RE = new RegExp(`\\b(${Object.keys(PROZESS).join('|')})\\s*\\(`, 'g')
+
+const HANDLE_FN = /\b(CreateFile|CreateFileA|CreateFileW|FindFirstFile|FindFirstFileA|FindFirstFileW|FindFirstFileEx|FindFirstFileExA|FindFirstFileExW)\s*\(/g
+const ALLOC_RE = /\b(malloc|calloc|realloc)\s*\(/g
+const LECK_FN: Record<string, 'CloseHandle' | 'RegCloseKey'> = { CreateFile: 'CloseHandle', CreateFileA: 'CloseHandle',
+  CreateFileW: 'CloseHandle', OpenProcess: 'CloseHandle', CreateEvent: 'CloseHandle', CreateEventA: 'CloseHandle',
+  CreateEventW: 'CloseHandle', CreateEventEx: 'CloseHandle', CreateEventExA: 'CloseHandle', CreateEventExW: 'CloseHandle',
+  RegOpenKeyEx: 'RegCloseKey', RegOpenKeyExA: 'RegCloseKey', RegOpenKeyExW: 'RegCloseKey' }
+const LECK_RE = new RegExp(`\\b(${Object.keys(LECK_FN).join('|')})\\s*\\(`, 'g')
+const UEBERLAUF_PRUEFUNG = /\bSIZE_MAX\b|numeric_limits|\bSize[Tt]Mult\b|\bSIZETMult\b|\bU?Long(?:Long)?Mult\b|\bUIntMult\b|\bDWordMult\b|_mul_overflow|\bckd_mul\b|\bsafe_mul/
+
+// Name links vom = vor einer Stelle (h = f(...), HANDLE h = (HANDLE)f(...), p = static_cast<T*>(malloc(...))); auch T h(f(...)).
+function zielVor(code: string, at: number): string | undefined {
+  const davor = code.slice(Math.max(0, at - 200), at).replace(/::\s*$/, '')
+  const m = /([A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*)\s*(?:\[[^\]]*\]\s*)?=(?![=])\s*(?:\(\s*(?:const\s+)?[A-Za-z_][\w\s:]*[\s*&]*\)\s*|(?:static_cast|reinterpret_cast)\s*<[^<>]*>\s*\(\s*)?$/.exec(davor)
+  if (m?.[1]) return m[1].replace(/\s+/g, '')
+  const d = /\b(?:HANDLE|HKEY|auto)\s+([A-Za-z_]\w*)\s*[({]\s*$/.exec(davor)
+  return d?.[1]
+}
+
+// Übergabe an eine andere Funktion: der Name ist das einzige Argument eines Aufrufs f(name), f ist keine Funktion der C-Laufzeit
+// oder von Windows, die den Inhalt sofort benutzt. Die Prüfung bzw. das Schliessen liegt dann beim Empfänger (gemessen 28.11.2026
+// im Juliet-Prüfsatz: die "Sink"-Funktionen prüfen und schliessen selbst).
+const BENUTZT_SOFORT = /^(?:mem\w*|str\w*|wcs\w*|_?mbs\w*|_?tcs\w*|w?printf|puts|fputs|fgets|fgetws|fread|fwrite|\w*ZeroMemory|\w*CopyMemory|\w*FillMemory|\w*MoveMemory|StringC\w+|lstr\w+|printLine|printWLine|SetEvent|ResetEvent|PulseEvent|FlushFileBuffers|SetEndOfFile|GetFileType|CancelIo|sizeof|_msize)$/
+function uebergabe(code: string, p: number, laenge: number): boolean {
+  const davor = /([A-Za-z_]\w*)\s*\(\s*&?\s*$/.exec(code.slice(Math.max(0, p - 80), p))
+  if (!davor?.[1] || KEIN_NAME.has(davor[1]) || BENUTZT_SOFORT.test(davor[1])) return false
+  return /^\s*\)/.test(code.slice(p + laenge, p + laenge + 20))
+}
+
+// Hat «name» vor der Stelle zuletzt NULL bekommen (p = NULL; ... p = realloc(p, n))? Dann ist realloc(NULL, n) wie malloc und
+// verliert keinen Block (gemessen 28.11.2026 im Juliet-Prüfsatz: 2'736 von 3'127 roten Stellen waren so). Ein &p dazwischen kann p
+// ändern: dann nicht.
+function vorherNull(code: string, fn: Fn | undefined, name: string, at: number): boolean {
+  if (!fn) return false
+  const n = esc(name).replace(/(\\\.|->)/g, '\\s*$1\\s*')
+  const vorher = code.slice(fn.start, anweisungsAnfang(code, at))
+  let letzte: RegExpExecArray | undefined
+  for (const m of vorher.matchAll(new RegExp(`(?<![\\w.>])${n}\\s*=(?!=)\\s*([^;]*);`, 'g'))) letzte = m
+  if (!letzte || !/^\s*(?:NULL|nullptr|0)\s*$/.test(letzte[1] ?? '')) return false
+  return !new RegExp(`&\\s*${n}(?![\\w])`).test(vorher.slice((letzte.index ?? 0) + letzte[0].length))
+}
+
+function anweisungsAnfang(code: string, at: number): number {
+  let k = at - 1
+  while (k >= 0 && code[k] !== ';' && code[k] !== '{' && code[k] !== '}') k--
+  return k + 1
+}
+
+export function cmusterBefunde(text: string, file: string): SFund[] {
+  if (!CMUSTER_DATEI.test(file)) return []
+  const code = cmBereinigt(text)
+  const paar = klammerPaare(code)
+  const fns = funktionen(code, paar)
+  const ctx: Kontext = { code, paar, fns }
+  const roh = text.split(/\r?\n/)
+  const funde: SFund[] = []
+  const gemeldet = new Set<string>()
+  const melden = (at: number, kode: string, schwer: boolean, de: string, en: string) => {
+    const nr = zeileVon(code, at)
+    if (OK_SICHER.test(roh[nr - 1] ?? '')) return
+    const schluessel = `${kode}@${nr}`
+    if (gemeldet.has(schluessel)) return
+    gemeldet.add(schluessel)
+    funde.push({ line: nr, col: at - code.lastIndexOf('\n', at - 1), code: kode, schwer, scanner: t('Muster', 'pattern'), text: t(de, en) })
+  }
+
+  // C-UEBERLAUF2: scanf-Familie mit %s/%[ ohne Breite
+  for (const m of code.matchAll(SCANF_RE)) {
+    const at = m.index ?? 0
+    if (!freierAufruf(code, at)) continue
+    const args = argumente(code, paar, at + m[0].length - 1)
+    const fmtArg = args[SCANF[m[1] ?? ''] ?? 0]
+    if (!fmtArg) continue
+    const fmt = literalInhalt(code, text, fmtArg)
+    const umw = fmt === undefined ? undefined : scanfOhneBreite(fmt)
+    if (!umw) continue
+    melden(at, 'C-UEBERLAUF2', true,
+      `${m[1]}() mit «${umw}» ohne Breite liest beliebig viele Zeichen in den Puffer - ein zu langer Eintrag überschreibt Speicher. Breite angeben (z. B. %63s bei char puffer[64]) oder ${m[1]}_s mit Puffergrösse verwenden.`,
+      `${m[1]}() with «${umw}» without a width reads any number of characters into the buffer - a long input overwrites memory. Give a width (e.g. %63s for char buffer[64]) or use ${m[1]}_s with the buffer size.`)
+  }
+  // C-UEBERLAUF2 (Hinweis): strncpy ohne Endnull
+  for (const m of code.matchAll(STRNCPY_RE)) {
+    const at = m.index ?? 0
+    if (!freierAufruf(code, at)) continue
+    const args = argumente(code, paar, at + m[0].length - 1)
+    const ziel = schaelen(args[0]?.t ?? '')
+    const fn = fnBei(fns, at)
+    const nachher = code.slice(paar[at + m[0].length - 1] ?? at, fn ? fn.ende : code.length)
+    if (/^[A-Za-z_]\w*(?:(?:\.|->)\w+)*$/.test(ziel) &&
+      new RegExp(`(?<![\\w.>])${esc(ziel)}\\s*\\[[^\\]]*\\]\\s*=\\s*(?:0\\b|(?:L|u8|u|U)?'\\s*')`).test(nachher)) continue
+    // Grenze strlen(quelle) + 1: die Endnull der Quelle wird mitkopiert
+    const quelle = schaelen(args[1]?.t ?? '')
+    if (/^[A-Za-z_]\w*$/.test(quelle) && new RegExp(`^(?:strlen|wcslen|_tcslen)\\s*\\(\\s*${quelle}\\s*\\)\\s*\\+\\s*1$`).test((args[2]?.t ?? '').trim())) continue
+    melden(at, 'C-UEBERLAUF2', false,
+      `${m[1]}() schreibt keine Endnull, wenn die Quelle die Grenze erreicht - der Text läuft danach in fremden Speicher. ${m[1] === 'strncpy' ? 'strncpy_s' : `${m[1]}_s`} oder StringCchCopy verwenden, oder danach ziel[grösse - 1] = 0 setzen.`,
+      `${m[1]}() writes no terminating null when the source reaches the limit - the text then runs into foreign memory. Use ${m[1] === 'strncpy' ? 'strncpy_s' : `${m[1]}_s`} or StringCchCopy, or set target[size - 1] = 0 afterwards.`)
+  }
+
+  // C-PROCESS-START
+  for (const m of code.matchAll(PROZESS_RE)) {
+    const at = m.index ?? 0
+    const fnName = m[1] ?? ''
+    if (!freierAufruf(code, at)) continue
+    const args = argumente(code, paar, at + m[0].length - 1)
+    if (args.length === 0) continue
+    let gefunden: Herkunft | undefined
+    if (/^ShellExecuteEx/.test(fnName)) {
+      // ShellExecuteEx(&sei): die Felder lpFile und lpParameters der Struktur in derselben Funktion
+      const s = /^&?\s*([A-Za-z_]\w*)$/.exec(schaelen(args[0]?.t ?? ''))
+      const fn = fnBei(fns, at)
+      if (s?.[1] && fn) {
+        const feld = new RegExp(`(?<![\\w.>])${esc(s[1])}\\s*(?:\\.|->)\\s*(?:lpFile|lpParameters)\\s*=(?!=)`, 'g')
+        for (const f of code.slice(fn.start, at).matchAll(feld)) {
+          const pos = fn.start + (f.index ?? 0) + f[0].length
+          const wert = code.slice(pos, code.indexOf(';', pos) < 0 ? pos : code.indexOf(';', pos))
+          const h = herkunft(wert, ctx, pos)
+          if (DYNAMISCH.has(h.art)) {
+            gefunden = h
+            break
+          }
+        }
+      }
+    } else {
+      for (const i of PROZESS[fnName] ?? []) {
+        const arg = args[i]
+        if (!arg) continue
+        const h = herkunft(arg.t, ctx, arg.at)
+        if (DYNAMISCH.has(h.art)) {
+          gefunden = h
+          break
+        }
+      }
+    }
+    if (gefunden) {
+      const grund = gefunden.art === 'parameter'
+        ? t(`mit dem Parameter «${gefunden.name}» als Befehl - Text des Aufrufers wird so zum Befehl`, `with the parameter «${gefunden.name}» as command - the caller's text becomes a command`)
+        : gefunden.art === 'puffer'
+          ? t(`mit einem Puffer${gefunden.name ? ` «${gefunden.name}»` : ''}, den sprintf & Co. mit Werten füllt - Text von aussen wird so zum Befehl`, `with a buffer${gefunden.name ? ` «${gefunden.name}»` : ''} filled with values by sprintf & co. - outside text becomes a command`)
+          : t('mit zusammengesetztem Text als Befehl - Text von aussen wird so zum Befehl', 'with concatenated text as command - outside text becomes a command')
+      melden(at, 'C-PROCESS-START', true,
+        `${fnName}() startet ein Programm ${grund}. Programmpfad fest, Argumente einzeln prüfen und in Anführungszeichen setzen; statt system/popen besser CreateProcessW mit festem lpApplicationName.`,
+        `${fnName}() starts a program ${grund}. Fixed program path, check each argument and quote it; instead of system/popen prefer CreateProcessW with a fixed lpApplicationName.`)
+    } else {
+      melden(at, 'C-PROCESS-START', false,
+        `${fnName}() startet ein Programm. Der Befehl ist fester Text oder seine Herkunft ist hier nicht sichtbar: prüfen, dass kein Text von aussen hineinkommt und Pfade mit Leerzeichen in Anführungszeichen stehen.`,
+        `${fnName}() starts a program. The command is fixed text or its origin is not visible here: check that no outside text gets in and that paths with spaces are quoted.`)
+    }
+  }
+
+  // C-HANDLE-VERGLEICH
+  const vergleich = (at: number, fnName: string) => melden(at, 'C-HANDLE-VERGLEICH', true,
+    `Das Ergebnis von ${fnName}() wird mit NULL/0 geprüft - bei einem Fehler gibt ${fnName}() aber INVALID_HANDLE_VALUE zurück, die Prüfung greift nie und das Programm arbeitet mit einem ungültigen Handle weiter. Mit == INVALID_HANDLE_VALUE prüfen.`,
+    `The result of ${fnName}() is checked against NULL/0 - on failure ${fnName}() returns INVALID_HANDLE_VALUE, so the check never fires and the program continues with an invalid handle. Check with == INVALID_HANDLE_VALUE.`)
+  for (const m of code.matchAll(HANDLE_FN)) {
+    const at = m.index ?? 0
+    const fnName = m[1] ?? ''
+    if (!freierAufruf(code, at)) continue
+    const zu = paar[at + m[0].length - 1] ?? -1
+    if (zu < 0) continue
+    // direkt: CreateFile(...) == NULL, (h = CreateFile(...)) == NULL, !CreateFile(...)
+    if (/^\s*\)?\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b/.test(code.slice(zu + 1, zu + 40)) ||
+      /(?:\b(?:NULL|nullptr|0)\s*(?:==|!=)\s*\(?\s*|!\s*\(?\s*)$/.test(code.slice(Math.max(0, at - 40), at).replace(/[A-Za-z_]\w*(?:(?:\.|->)\w+)*\s*=(?!=)\s*$/, ''))) {
+      vergleich(at, fnName)
+      continue
+    }
+    const name = zielVor(code, at)
+    if (!name) continue
+    const fn = fnBei(fns, at)
+    const bisEnde = fn ? fn.ende : code.length
+    let bereich = code.slice(zu + 1, bisEnde)
+    const n = esc(name).replace(/(\\\.|->)/g, '\\s*$1\\s*')
+    const neu = new RegExp(`(?<![\\w.>])${n}\\s*=(?!=)`).exec(bereich)
+    if (neu) bereich = bereich.slice(0, neu.index)
+    const muster = new RegExp(`(?<![\\w.>])${n}\\s*(?:==|!=)\\s*(?:NULL|nullptr|0)\\b|\\b(?:NULL|nullptr|0)\\s*(?:==|!=)\\s*${n}(?![\\w.]|->)|!\\s*${n}(?![\\w.\\[(]|\\s*->)|\\b(?:if|while)\\s*\\(\\s*${n}\\s*(?:\\)|&&|\\|\\|)`, 'g')
+    for (const v of bereich.matchAll(muster)) vergleich(zu + 1 + (v.index ?? 0), fnName)
+  }
+
+  // C-RUECKGABE
+  for (const m of code.matchAll(ALLOC_RE)) {
+    const at = m.index ?? 0
+    const fnName = m[1] ?? ''
+    if (!freierAufruf(code, at)) continue
+    const offen = at + m[0].length - 1
+    const zu = paar[offen] ?? -1
+    if (zu < 0) continue
+    const name = zielVor(code, at)
+    if (!name) continue
+    const args = argumente(code, paar, offen)
+    if (fnName === 'realloc' && schaelen(args[0]?.t ?? '').replace(/\s+/g, '') === name && !vorherNull(code, fnBei(fns, at), name, at)) {
+      melden(at, 'C-RUECKGABE', true,
+        `«${name}» = realloc(${name}, ...): schlägt realloc fehl, kommt NULL zurück und überschreibt «${name}» - der alte Speicherblock ist verloren (Leck). Erst in eine eigene Variable, auf NULL prüfen, dann zuweisen.`,
+        `«${name}» = realloc(${name}, ...): if realloc fails it returns NULL and overwrites «${name}» - the old memory block is lost (leak). Assign to a separate variable first, check for NULL, then assign.`)
+      continue
+    }
+    // In derselben Anweisung geprüft: if ((p = malloc(n)) == NULL), if (!(p = malloc(n)))
+    const anfang = anweisungsAnfang(code, at)
+    let ende = zu
+    while (ende < code.length && code[ende] !== ';' && code[ende] !== '{') ende++
+    const anweisung = code.slice(anfang, ende)
+    if (/\b(?:NULL|nullptr)\b|[=!]=\s*0\b|!\s*\(/.test(anweisung)) continue
+    const fn = fnBei(fns, at)
+    if (!fn) continue
+    const n = esc(name).replace(/(\\\.|->)/g, '\\s*$1\\s*')
+    const naechste = new RegExp(`(?<![\\w.>])${n}(?![\\w]|\\s*::)`).exec(code.slice(ende, fn.ende))
+    if (!naechste) continue
+    const p = ende + naechste.index
+    const davor = code.slice(Math.max(fn.start, p - 60), p)
+    const danach = code.slice(p + naechste[0].length, p + naechste[0].length + 40)
+    const geprueft = /!\s*\(?\s*$/.test(davor) || /^\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b/.test(danach) ||
+      /\b(?:NULL|nullptr|0)\s*(?:==|!=)\s*$/.test(davor) ||
+      (/(?:\b(?:if|while)\s*\(|&&|\|\|)\s*\(?\s*$/.test(davor) && /^\s*(?:\)|&&|\|\||\?)/.test(danach)) || /^\s*\?/.test(danach) ||
+      /\breturn\s*$/.test(davor) || /\bfree\s*\(\s*$/.test(davor) || uebergabe(code, p, naechste[0].length) ||
+      (/(?<![=!<>])=\s*$/.test(davor) && /^\s*;/.test(danach)) // Kopie in eine andere Variable (q = p;): die Prüfung folgt dort
+    if (geprueft) continue
+    melden(at, 'C-RUECKGABE', false,
+      `Die Rückgabe von ${fnName}() in «${name}» wird verwendet, ohne vorher auf NULL geprüft zu sein - fehlt Speicher, stürzt das Programm ab. Direkt danach prüfen: if (${name} == NULL) { ... }.`,
+      `The return value of ${fnName}() in «${name}» is used without a NULL check first - when memory runs out, the program crashes. Check right after: if (${name} == NULL) { ... }.`)
+  }
+
+  // C-HANDLE-LECK
+  for (const m of code.matchAll(LECK_RE)) {
+    const at = m.index ?? 0
+    const fnName = m[1] ?? ''
+    if (!freierAufruf(code, at)) continue
+    const fn = fnBei(fns, at)
+    if (!fn) continue
+    let name: string | undefined
+    if (LECK_FN[fnName] === 'RegCloseKey') {
+      const args = argumente(code, paar, at + m[0].length - 1)
+      const a = /^&\s*([A-Za-z_]\w*)$/.exec((args[4]?.t ?? '').trim())
+      name = a?.[1]
+    } else {
+      name = zielVor(code, at)
+    }
+    if (!name || !/^[A-Za-z_]\w*$/.test(name) || /^m_/.test(name) || fn.params.has(name)) continue
+    const koerper = code.slice(fn.start, fn.ende)
+    const n = esc(name)
+    // nur lokale Variablen (sonst ist es ein Feld oder ein globaler Wert)
+    if (!new RegExp(`\\b(?:HANDLE|HKEY|auto|PHANDLE)\\b[^;{}()=]*(?<![\\w.>])${n}\\b`).test(code.slice(fn.start, at + 1))) continue
+    const schliesser = LECK_FN[fnName] ?? 'CloseHandle'
+    if (new RegExp(`\\b${schliesser}\\s*\\(\\s*${n}\\s*\\)`).test(koerper)) continue
+    if (new RegExp(`\\breturn\\b[^;]*(?<![\\w.>])${n}\\b|=\\s*${n}\\s*[;,)]|std::move\\s*\\(\\s*${n}\\s*\\)|\\b(?:reset|Attach|attach)\\s*\\(\\s*${n}\\s*\\)|\\b(?:unique_handle|unique_hkey|unique_hfile|unique_event|CHandle|CRegKey|unique_ptr)\\b[^;]*\\(\\s*${n}\\s*[,)]`).test(koerper)) continue
+    let weiter = false
+    for (const u of koerper.matchAll(new RegExp(`(?<![\\w.>])${n}(?!\\w)`, 'g'))) {
+      if (uebergabe(code, fn.start + (u.index ?? 0), u[0].length) && !new RegExp(`\\b${schliesser}\\s*\\(\\s*$`).test(code.slice(0, fn.start + (u.index ?? 0)))) weiter = true
+    }
+    if (weiter) continue
+    melden(at, 'C-HANDLE-LECK', false,
+      `${fnName}() öffnet «${name}», aber diese Funktion schliesst es nie mit ${schliesser}(${name}) - jeder Aufruf lässt einen Handle offen (Datei bleibt gesperrt, Handles gehen aus). ${schliesser} auf jedem Weg aufrufen oder eine Hülle wie wil::unique_handle nehmen.`,
+      `${fnName}() opens «${name}», but this function never closes it with ${schliesser}(${name}) - every call leaks a handle (file stays locked, handles run out). Call ${schliesser} on every path or use a wrapper such as wil::unique_handle.`)
+  }
+
+  // C-GROESSE-RECHNUNG
+  const groesse = (at: number, ausdruck: string, wo: string) => {
+    const faktoren = faktorenOben(ausdruck)
+    if (faktoren.length < 2) return
+    const fn = fnBei(fns, at)
+    const vorher = code.slice(fn ? fn.start : 0, at)
+    const offen = faktoren.filter(f => !konstante(f, code, vorher))
+    if (offen.length === 0) return
+    if (UEBERLAUF_PRUEFUNG.test(vorher)) return
+    for (const f of offen) {
+      const n = esc(f)
+      if (/^[A-Za-z_]\w*$/.test(f) && new RegExp(`(?<![\\w.>])${n}\\b[^;{}]*[<>]=?[^;{}]*\\/|\\/[^;{}]*[<>]=?[^;{}]*(?<![\\w.>])${n}\\b`).test(vorher)) return
+      // Obergrenze mit einer Konstanten vorher (if (n > MAX) return; if (n < 100) ...)
+      // (n > 0 ist keine Obergrenze und zählt nicht; n > MAX nur mit Abbruch return/throw/exit/goto danach)
+      const k = '(?:\\d[\\w.]*|[A-Z_][A-Z0-9_]*\\b)'
+      if (/^[A-Za-z_]\w*$/.test(f) && new RegExp(`(?<![\\w.>])${n}\\s*<=?\\s*${k}|\\b${k}\\s*>=?\\s*${n}\\b|(?<![\\w.>])${n}\\s*>=?\\s*${k}[^;{}]*\\)\\s*\\{?\\s*(?:return|throw|exit|goto|abort)\\b`).test(vorher)) return
+    }
+    melden(at, 'C-GROESSE-RECHNUNG', false,
+      `${wo}: die Grösse «${ausdruck.trim().replace(/\s+/g, ' ')}» wird multipliziert, ohne vorher auf Überlauf zu prüfen - bei grossen Werten läuft die Zahl über, es wird zu wenig Speicher geholt und danach darüber hinaus geschrieben. Vorher prüfen (z. B. if (n > SIZE_MAX / sizeof(T))) oder calloc(n, grösse) nehmen.`,
+      `${wo}: the size «${ausdruck.trim().replace(/\s+/g, ' ')}» is multiplied without an overflow check - with large values the number wraps, too little memory is allocated and later overwritten. Check first (e.g. if (n > SIZE_MAX / sizeof(T))) or use calloc(n, size).`)
+  }
+  for (const m of code.matchAll(/\bmalloc\s*\(/g)) {
+    const at = m.index ?? 0
+    if (!freierAufruf(code, at)) continue
+    const args = argumente(code, paar, at + m[0].length - 1)
+    if (args.length === 1 && args[0]) groesse(at, args[0].t, 'malloc')
+  }
+  for (const m of code.matchAll(/\bnew\b\s*(?:\(\s*std::nothrow\s*\)\s*)?[A-Za-z_][\w:]*(?:\s*<[^;{}()]*?>)?[\s*]*\[/g)) {
+    const at = m.index ?? 0
+    const auf = at + m[0].length - 1
+    const zu = paar[auf] ?? -1
+    if (zu < 0) continue
+    groesse(at, code.slice(auf + 1, zu), 'new[]')
+  }
+
+  return funde.sort((a, b) => a.line - b.line || a.col - b.col)
+}
+
+// Faktoren eines Ausdrucks an binären * auf oberster Ebene; ein Ausdruck ohne * gibt einen Faktor.
+function faktorenOben(s: string): string[] {
+  const out: string[] = []
+  let tiefe = 0
+  let start = 0
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k]
+    if (c === '(' || c === '[' || c === '{') tiefe++
+    else if (c === ')' || c === ']' || c === '}') tiefe--
+    else if (c === '-' && s[k + 1] === '>') k++
+    else if (c === '*' && tiefe === 0 && s[k + 1] !== '=') {
+      const j = vor(s, k - 1)
+      if (j >= 0 && /[\w)\]]/.test(s[j] ?? '')) {
+        out.push(s.slice(start, k).trim())
+        start = k + 1
+      }
+    } else if ((c === '+' || c === '-' || c === '<' || c === '>' || c === '?' || c === '/') && tiefe === 0) {
+      // eine Summe oder ein Vergleich oben: kein reines Produkt, die Regel bleibt still
+      return [s.trim()]
+    }
+  }
+  out.push(s.slice(start).trim())
+  return out
+}
+
+// Konstant: Zahl, sizeof, _countof, ARRAYSIZE, GROSS_GESCHRIEBENER Name, ein Ausdruck nur daraus ((10+1)), eine const/constexpr- oder
+// #define-Konstante der Datei, oder eine Variable, die in der Funktion zuletzt vor der Stelle eine Zahl bekam (n = 20; ... n * 4).
+function konstante(f: string, code: string, vorher: string): boolean {
+  const s = f.replace(/^\(\s*([\s\S]*?)\s*\)$/, '$1').trim()
+  const rest = s.replace(/\bsizeof\s*\([^()]*\)|\b(?:_countof|ARRAYSIZE)\s*\([^()]*\)|\bsizeof\s+\w+|\b\d[\w.']*|\b[A-Z][A-Z0-9_]*\b/g, '')
+  if (/^[\s+\-*/%()]*$/.test(rest)) return true
+  if (!/^[A-Za-z_]\w*$/.test(s)) return false
+  if (new RegExp(`\\b(?:constexpr|const)\\b[^;=()]*\\b${s}\\s*=\\s*[\\d(]|#\\s*define\\s+${s}\\b`).test(code)) return true
+  let letzte: string | undefined
+  for (const m of vorher.matchAll(new RegExp(`(?<![\\w.>])${s}\\s*=(?!=)\\s*([^;]*);`, 'g'))) letzte = m[1]
+  return letzte !== undefined && /^\s*\d[\w.']*\s*$/.test(letzte)
+}
