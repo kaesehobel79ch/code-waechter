@@ -465,6 +465,152 @@ function prozessRot(text: string): { funde: SFund[]; aufrufe: Set<number> } {
   return { funde, aufrufe }
 }
 
+// ---- Harmony 2: Patch-Methoden, an denen Harmony beim Patchen abbricht oder die still nichts bewirken (29.11.2026: "Harmony
+// muss rein"). Belegt am Quelltext von Harmony (github.com/pardeike/Harmony, master, gelesen 29.11.2026) und an der Anleitung
+// (harmony.pardeike.net/articles/patching-*.html):
+// - HARMONY-PARAMETER: ein Parameter mit "__", der kein Sondername und keine Nummer ist (MethodCreatorTools.EmitCallParameter:
+//   "Parameter __x does not contain a valid index"). Mit [HarmonyArgument] umbenannte Parameter bleiben aussen vor.
+// - HARMONY-RUECKGABE: Prefix nur void oder bool (MethodCreator.AddPrefixes: 'has not "bool" or "void" return type'); Postfix mit
+//   Rückgabe nur als Durchreiche mit genau dem Typ des ersten Parameters (AddPostfixes: "does not match type of its first parameter",
+//   ohne Parameter 'must have a "void" return type'); Transpiler liefert IEnumerable<CodeInstruction> (Anleitung: "must").
+// - HARMONY-WIRKUNGSLOS: __result oder ___feld ohne ref wird zugewiesen (Anleitung: zum Ändern "by reference"), __state ohne ref/out
+//   im Prefix zugewiesen (Harmony lädt dann nur eine Kopie, Ldloc: der Postfix sieht den Wert nie). In einer Durchreiche (Postfix mit
+//   Rückgabe) ist das Zuweisen des ersten Parameters gewollt.
+// Nicht prüfbar ohne das Ziel: ob ein gewöhnlicher Parametername im Original vorkommt (das prüft bei Spiel-Mods dllcheck).
+const HARMONY_SONDER = new Set(['__instance', '__result', '__resultRef', '__state', '__args', '__originalMethod', '__runOriginal', '__exception'])
+// Attribute dürfen selbst [] enthalten (new Type[] { … }, Gegenprüfung 30.11.2026), eine Ebene tief.
+const CS_KOPF = /((?:\[(?:[^[\]]|\[[^[\]]*\])*\]\s*)*)((?:(?:public|private|internal|protected|static|unsafe|new|async|extern|override|virtual)\s+)*)([\w.]+(?:\s*<[^;{}()]*?>)?(?:\s*\[\s*\])?\??)\s+(\w+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:where\s+[^{;]*)?(\{|=>)/g
+const TYP_GLEICH = (a: string): string =>
+  a.replace(/\s+/g, '').replace(/^System\./, '').replace(/^(String|Int32|Int64|Boolean|Single|Double|Object)$/, x =>
+    ({ String: 'string', Int32: 'int', Int64: 'long', Boolean: 'bool', Single: 'float', Double: 'double', Object: 'object' })[x] ?? x)
+
+// Teilt eine Parameterliste an den Kommas der obersten Ebene (nicht in <>, [], ()).
+function csParameter(liste: string): string[] {
+  const out: string[] = []
+  let tiefe = 0
+  let start = 0
+  for (let i = 0; i < liste.length; i++) {
+    const c = liste[i]
+    if (c === '<' || c === '[' || c === '(') tiefe++
+    else if (c === '>' || c === ']' || c === ')') tiefe--
+    else if (c === ',' && tiefe === 0) {
+      out.push(liste.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (liste.slice(start).trim() !== '') out.push(liste.slice(start))
+  return out.map(x => x.trim()).filter(x => x !== '')
+}
+
+type CsParam = { name: string; typ: string; mod: string; umbenannt: boolean }
+function csParam(roh: string): CsParam | undefined {
+  const umbenannt = /\[\s*(?:HarmonyLib\.)?HarmonyArgument\b/.test(roh)
+  const ohne = roh.replace(/\[[^\]]*\]/g, ' ').replace(/=.*$/s, '').trim()
+  const m = /^((?:(?:ref|out|in|params|this|scoped)\s+)*)(.+?)\s+(@?\w+)$/s.exec(ohne)
+  return m ? { mod: m[1].trim(), typ: m[2].trim(), name: m[3].replace(/^@/, ''), umbenannt } : undefined
+}
+
+// Ende des Rumpfs: passende schliessende Klammer bzw. das Semikolon eines Ausdrucks (=>), auf der obersten Ebene.
+function rumpfEnde(c: string, ab: number, art: string): number {
+  let tiefe = 0
+  for (let i = ab; i < c.length; i++) {
+    const z = c[i]
+    if (z === '{' || z === '(' || z === '[') tiefe++
+    else if (z === '}' || z === ')' || z === ']') {
+      tiefe--
+      if (art === '{' && tiefe === 0 && z === '}') return i + 1
+    } else if (art === '=>' && z === ';' && tiefe === 0) return i + 1
+  }
+  return c.length
+}
+
+const zugewiesen = (rumpf: string, name: string): boolean => {
+  const n = name.replace(/[$]/g, '\\$&')
+  return (
+    new RegExp(`(?<![\\w.])${n}\\s*(?:[-+*/%&|^]|<<|>>|\\?\\?)?=(?![=>])`).test(rumpf) ||
+    new RegExp(`(?:\\+\\+|--)\\s*${n}\\b|(?<![\\w.])${n}\\s*(?:\\+\\+|--)`).test(rumpf) ||
+    // als ref/out an eine andere Methode weitergereicht: dort geändert (Echtprobe 29.11.2026, IngredientClient.AfterItemCount)
+    new RegExp(`\\b(?:ref|out)\\s+${n}\\b`).test(rumpf)
+  )
+}
+
+// Von Hand angemeldete Patch-Methoden: new HarmonyMethod(typeof(X), nameof(Name)) bzw. "Name", auch über GetMethod(nameof(Name)).
+// Mit "prefix:" usw. davor ist die Art bekannt, sonst nicht (dann nur die Prüfungen, die für jede Art gelten).
+function vonHandAngemeldet(text: string): Map<string, string> {
+  const out = new Map<string, string>()
+  // Klammerinhalt mit bis zu zwei inneren Klammerebenen (typeof(X), GetMethod(nameof(N), ...)).
+  const re = /(?:\b(prefix|postfix|transpiler|finalizer)\s*:\s*)?\bnew\s+(?:HarmonyLib\.)?HarmonyMethod\s*\(((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*)\)/gi
+  for (const m of text.matchAll(re)) {
+    const n = /nameof\s*\(\s*(?:[\w.]+\.)?(\w+)\s*\)|"(\w+)"/.exec(m[2])
+    const name = n?.[1] ?? n?.[2]
+    if (name === undefined) continue
+    const art = m[1] ? m[1][0].toUpperCase() + m[1].slice(1).toLowerCase() : ''
+    out.set(name, out.has(name) && out.get(name) !== art ? '' : art)
+  }
+  return out
+}
+
+export function harmonyBefunde(text: string): SFund[] {
+  const c = csBereinigt(text)
+  const roh = text.split(/\r?\n/)
+  const funde: SFund[] = []
+  const zeileVon = (i: number): number => c.slice(0, i).split('\n').length
+  const fund = (i: number, code: string, de: string, en: string): void => {
+    const line = zeileVon(i)
+    if (OK_SICHER.test(roh[line - 1] ?? '')) return
+    funde.push({ line, col: i - (c.lastIndexOf('\n', i - 1) + 1) + 1, code, schwer: true, scanner: t('Muster', 'pattern'), text: t(de, en) })
+  }
+  const vonHand = vonHandAngemeldet(text)
+  for (const m of c.matchAll(CS_KOPF)) {
+    // auch in einer Liste: [HarmonyPostfix, HarmonyPriority(Priority.Low)] (Gegenprüfung 30.11.2026)
+    const attr = /[[,]\s*(?:HarmonyLib\.)?Harmony(Prefix|Postfix|Transpiler|Finalizer)\s*(?=[,\]])/.exec(m[1])?.[1]
+    const art = PATCH_NAME.test(m[4]) ? m[4] : (attr ?? vonHand.get(m[4]))
+    if (art === undefined) continue
+    const anfang = (m.index ?? 0) + m[0].length - m[6].length
+    const kopf = (m.index ?? 0) + m[1].length + m[2].length
+    const rumpf = c.slice(anfang, rumpfEnde(c, anfang, m[6]))
+    const params = csParameter(m[5]).map(csParam).filter((p): p is CsParam => p !== undefined)
+    const rueck = TYP_GLEICH(m[3])
+    const durchreiche = art === 'Postfix' && rueck !== 'void'
+    for (const p of params) {
+      if (p.umbenannt) continue
+      if (p.name.startsWith('__') && !p.name.startsWith('___') && !HARMONY_SONDER.has(p.name) && !/^__\d+$/.test(p.name)) {
+        fund(kopf, 'HARMONY-PARAMETER',
+          `Parameter «${p.name}» der Patch-Methode «${m[4]}»: Harmony bricht beim Patchen ab (kein Sondername und keine Nummer). Erlaubt: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___feld`,
+          `parameter «${p.name}» of patch method «${m[4]}»: Harmony fails when patching (neither a special name nor an index). Allowed: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___field`)
+      }
+      const ohneRef = !/\b(ref|out)\b/.test(p.mod)
+      const feld = p.name.startsWith('___') && p.name.length > 3
+      const state = p.name === '__state' && art === 'Prefix'
+      const ergebnis = p.name === '__result' && !(durchreiche && p === params[0])
+      if (ohneRef && (feld || state || ergebnis) && zugewiesen(rumpf, p.name)) {
+        fund(kopf, 'HARMONY-WIRKUNGSLOS',
+          `«${p.name}» wird in «${m[4]}» zugewiesen, ist aber kein ref-Parameter: die Änderung kommt nie beim Spiel ${state ? 'bzw. beim Postfix ' : ''}an - "ref ${p.typ} ${p.name}"${state ? ' oder "out"' : ''} schreiben`,
+          `«${p.name}» is assigned in «${m[4]}» but is not a ref parameter: the change never arrives${state ? ' (nor in the postfix)' : ''} - write "ref ${p.typ} ${p.name}"${state ? ' or "out"' : ''}`)
+      }
+    }
+    if (art === 'Prefix' && rueck !== 'void' && rueck !== 'bool') {
+      fund(kopf, 'HARMONY-RUECKGABE', `Prefix «${m[4]}» liefert «${m[3].trim()}»: Harmony nimmt nur void oder bool und bricht sonst beim Patchen ab`,
+        `prefix «${m[4]}» returns «${m[3].trim()}»: Harmony only accepts void or bool and fails otherwise`)
+    }
+    if (durchreiche) {
+      const erst = params[0]
+      if (erst === undefined) {
+        fund(kopf, 'HARMONY-RUECKGABE', `Postfix «${m[4]}» liefert «${m[3].trim()}» ohne Parameter: Harmony verlangt dann void und bricht sonst beim Patchen ab`,
+          `postfix «${m[4]}» returns «${m[3].trim()}» without parameters: Harmony requires void then and fails otherwise`)
+      } else if (/\b(ref|out|in)\b/.test(erst.mod) || TYP_GLEICH(erst.typ) !== rueck) {
+        fund(kopf, 'HARMONY-RUECKGABE', `Postfix «${m[4]}» liefert «${m[3].trim()}», der erste Parameter ist aber «${`${erst.mod} ${erst.typ}`.trim()}»: eine Durchreiche braucht genau denselben Typ, sonst bricht Harmony beim Patchen ab`,
+          `postfix «${m[4]}» returns «${m[3].trim()}» but its first parameter is «${`${erst.mod} ${erst.typ}`.trim()}»: a pass-through needs exactly the same type, otherwise Harmony fails`)
+      }
+    }
+    if (art === 'Transpiler' && !/^(?:System\.Collections\.Generic\.)?IEnumerable<(?:HarmonyLib\.)?CodeInstruction>$/.test(m[3].replace(/\s+/g, ''))) {
+      fund(kopf, 'HARMONY-RUECKGABE', `Transpiler «${m[4]}» liefert «${m[3].trim()}»: laut Harmony muss ein Transpiler IEnumerable<CodeInstruction> liefern`,
+        `transpiler «${m[4]}» returns «${m[3].trim()}»: per Harmony a transpiler must return IEnumerable<CodeInstruction>`)
+    }
+  }
+  return funde
+}
+
 export function musterBefunde(text: string, file = ''): SFund[] {
   const zeilen = text.split(/\r?\n/)
   // Prüfprojekte starten absichtlich Programme mit zusammengesetztem Text (gemessen 27.11.2026 in mehreren
@@ -515,6 +661,7 @@ export function musterBefunde(text: string, file = ''): SFund[] {
           'starts another program: only with a fixed program path, never with text from input, files or the network') })
     }
   }
+  if (harmony) funde.push(...harmonyBefunde(text))
   return funde.sort((a, b) => a.line - b.line || a.col - b.col)
 }
 

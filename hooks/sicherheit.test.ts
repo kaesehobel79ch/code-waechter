@@ -118,6 +118,49 @@ test('Harmony und Process.Start: Regeln aus der Anleitung von Harmony 2, bewusst
   expect(art('// Process.Start(x) war früher hier')).toEqual([])
 })
 
+test('Harmony: Parameter, Rückgabe und wirkungslose Zuweisungen nach dem Quelltext von Harmony 2', () => {
+  const art = (text: string) => musterBefunde(text).map(f => `${f.code}${f.schwer ? '!' : ''}@${f.line}`)
+  const kopf = 'using HarmonyLib;\n[HarmonyPatch(typeof(Spiel), "Tick")]\nclass P {\n'
+  // Sondernamen, Nummern, Felder und umbenannte Parameter sind erlaubt
+  expect(art(`${kopf}  static void Postfix(Spiel __instance, int __0, ref int ___zaehler, object[] __args, bool __runOriginal) { ___zaehler++; }\n}`)).toEqual([])
+  expect(art(`${kopf}  static void Prefix([HarmonyArgument("__x")] int __wert) { }\n}`)).toEqual([])
+  // Tippfehler im Sondernamen: Harmony bricht ab ("does not contain a valid index")
+  expect(art(`${kopf}  static void Postfix(Spiel __Instance) { }\n}`)).toEqual(['HARMONY-PARAMETER!@4'])
+  expect(art(`${kopf}  static void Postfix(\n    Spiel __instance,\n    ref int __results) { }\n}`)).toEqual(['HARMONY-PARAMETER!@4'])
+  // Rückgabe: Prefix nur void/bool, Postfix-Durchreiche mit dem Typ des ersten Parameters, Transpiler IEnumerable<CodeInstruction>
+  expect(art(`${kopf}  static int Prefix() { return 1; }\n}`)).toEqual(['HARMONY-RUECKGABE!@4'])
+  expect(art(`${kopf}  static string Postfix(string name) => name + "!";\n}`)).toEqual([])
+  expect(art(`${kopf}  static String Postfix(string name) => name;\n}`)).toEqual([])
+  expect(art(`${kopf}  static int Postfix() => 1;\n}`)).toEqual(['HARMONY-RUECKGABE!@4'])
+  expect(art(`${kopf}  static int Postfix(string name) => 1;\n}`)).toEqual(['HARMONY-RUECKGABE!@4'])
+  expect(art(`${kopf}  static int Postfix(ref int __result) => __result;\n}`)).toEqual(['HARMONY-RUECKGABE!@4'])
+  expect(art(`${kopf}  static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> codes) => codes;\n}`)).toEqual([])
+  expect(art(`${kopf}  static List<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> codes) => codes.ToList();\n}`)).toEqual(['HARMONY-RUECKGABE!@4'])
+  // Wirkungslos: ohne ref ändert die Zuweisung nichts; mit ref, als ref weitergereicht oder nur gelesen ist es richtig
+  expect(art(`${kopf}  static void Postfix(int __result) { __result = 5; }\n}`)).toEqual(['HARMONY-WIRKUNGSLOS!@4'])
+  expect(art(`${kopf}  static void Postfix(int __result)\n  {\n    Anpassen(ref __result);\n  }\n}`)).toEqual(['HARMONY-WIRKUNGSLOS!@4'])
+  expect(art(`${kopf}  static void Postfix(ref int __result) { __result = 5; }\n}`)).toEqual([])
+  expect(art(`${kopf}  static void Postfix(int __result) { if (__result == 5 || __result >= 2) Log(__result); }\n}`)).toEqual([])
+  expect(art(`${kopf}  static void Postfix(int ___menge) { ___menge += 2; }\n}`)).toEqual(['HARMONY-WIRKUNGSLOS!@4'])
+  expect(art(`${kopf}  static void Prefix(Stopwatch __state) { __state = Stopwatch.StartNew(); }\n}`)).toEqual(['HARMONY-WIRKUNGSLOS!@4'])
+  expect(art(`${kopf}  static void Prefix(out Stopwatch __state) { __state = Stopwatch.StartNew(); }\n}`)).toEqual([])
+  // Durchreiche: der erste Parameter darf zugewiesen werden, er wird ja zurückgegeben
+  expect(art(`${kopf}  static int Postfix(int __result) { __result += 1; return __result; }\n}`)).toEqual([])
+  // Von Hand angemeldet: die Methode zählt als Patch, auch ohne Namen Prefix und ohne Attribut
+  const hand = 'using HarmonyLib;\nclass Q {\n  static void Rein(Harmony h) { h.Patch(Z, prefix: new HarmonyMethod(typeof(Q), nameof(Bildschirm))); }\n  static int Bildschirm(Vector2i __result) { __result = new Vector2i(1, 1); return 0; }\n}'
+  expect(art(hand)).toEqual(['HARMONY-WIRKUNGSLOS!@4', 'HARMONY-RUECKGABE!@4'])
+  // Gegenprüfung 30.11.2026: Attribut in einer Liste, und ein Attribut mit [] davor oder danach
+  expect(art(`${kopf}  [HarmonyPostfix, HarmonyPriority(Priority.Low)]\n  static void Nachher(int __result) { __result = 1; }\n}`)).toEqual(['HARMONY-WIRKUNGSLOS!@5'])
+  expect(art(`${kopf}  [HarmonyPriority(Priority.Low), HarmonyPrefix]\n  static void Vorher(Spiel __Instance) { }\n}`)).toEqual(['HARMONY-PARAMETER!@5'])
+  expect(art('using HarmonyLib;\nclass P {\n  [HarmonyPrefix]\n  [HarmonyPatch(typeof(X), "M", new Type[] { typeof(int) })]\n  static void Vorher(Spiel __Instance) { }\n}')).toEqual(['HARMONY-PARAMETER!@5'])
+  expect(art(`${kopf}  [HarmonyPriority(1)]\n  static void Nachher(int __result) { var x = __result; }\n}`)).toEqual([])
+  // Wörter in Texten und Kommentaren zählen nicht; ohne Harmony in der Datei keine Prüfung
+  expect(art(`${kopf}  static void Postfix() { var s = "__Instance"; } // __results\n}`)).toEqual([])
+  expect(art('class Text {\n  static void Postfix(int __result) { __result = 1; }\n}')).toEqual([])
+  // bewusste Stelle
+  expect(art(`${kopf}  static void Postfix(int __result) { __result = 5; } // code-waechter:ok SICHERHEIT Probe\n}`)).toEqual([])
+})
+
 test('Auswahl: nur die passenden Scanner je Dateiart', () => {
   expect(scannerFuer('D:\\m\\Patch.cs')).toEqual({ devskim: true, cppcheck: false, bandit: false, gitleaks: true, muster: true })
   // Seit 24.11.2026 laufen eigene Muster auch bei C/C++ (Überlauf, Formatstring) und Python (eingebaute Schlüssel).

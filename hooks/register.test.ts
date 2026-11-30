@@ -4474,6 +4474,23 @@ test('Gelöschte Dateien: auch rote Meldungen verschwinden nach der Antwort; ist
   expect(auftraege[0]).not.toContain('rot_weg.py')
 })
 
+test('Gelöschte Dateien: eine Scan-Meldung bleibt stehen und wird gemeldet, auch wenn unter ihrem Namen nichts auf der Platte liegt', VERTRAUT, async ($, on) => {
+  scanSetup(on, 'Weg | D:\\weg |\n', { 'D:\\weg': 'fehlt' })
+  on('fs.exists', () => ({ value: false }))
+  on('turn.complete', () => ({ text: 'fertig' }))
+  const auftraege: string[] = []
+  on('prompt.submit', (_$, e) => {
+    auftraege.push(e.text)
+    return { text: e.text }
+  })
+  await $.command.run({ command: 'scan', args: 'Weg' } as never)
+  expect(await scanResult($, 'Scan Weg')).toContain('nicht gefunden')
+  await $.turn.complete({ answer: 'fertig', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' } as never)
+  expect(auftraege.length).toBe(1)
+  expect(auftraege[0]).toContain('Scan ')
+  expect(auftraege[0]).not.toContain('warten.txt')
+})
+
 test('Selbstmeldung: dieselbe Datei höchstens dreimal, damit eine unbehebbare Meldung keine Schleife macht', VERTRAUT, async ($, on) => {
   withTemp(on)
   const uhr = mock.clock(on)

@@ -28,6 +28,14 @@
 //                                kein CloseHandle bzw. RegCloseKey dieser Variable in derselben Funktion. Still, wenn der Handle
 //                                zurückgegeben, weitergegeben (= h, std::move, reset, Attach) oder direkt in ein Feld, ein Argument
 //                                oder eine Hülle geschrieben wird. CERT FIO42-C; Microsoft C6335 (nur Prozess-Handles).
+//   C-PRUEFEN-TEMP      Fehler   Ein Pfad aus dem Temp-Ordner (GetTempPath, GetTempFileName, getenv("TEMP"/"TMP"/"TMPDIR"),
+//                                std::filesystem::temp_directory_path, "/tmp/") wird erst auf Vorhandensein geprüft (access,
+//                                _access, PathFileExists, GetFileAttributes, stat, std::filesystem::exists) und danach geöffnet,
+//                                gelöscht oder verschoben (fopen, CreateFile, DeleteFile, MoveFile, CopyFile, remove, rename, open):
+//                                dazwischen kann ein anderes Programm dort eine Datei oder Verknüpfung unterschieben. CERT FIO45-C,
+//                                CWE-367, Lückenliste L18 (29.11.2026). Still mit exklusivem Anlegen (CREATE_NEW, O_EXCL,
+//                                fopen-Modus mit x).
+//                       Hinweis  derselbe Ablauf mit einem anderen Pfad.
 //   C-GROESSE-RECHNUNG  Hinweis  malloc(a * b) oder new T[a * b], wenn ein Faktor keine Konstante ist und die Funktion vorher keine
 //                                Überlaufprüfung macht (Vergleich mit einer Division, SIZE_MAX, numeric_limits, SizeTMult,
 //                                __builtin_mul_overflow ...). CWE-190; CERT INT30-C; Microsoft C26831.
@@ -769,7 +777,83 @@ export function cmusterBefunde(text: string, file: string): SFund[] {
     groesse(at, code.slice(auf + 1, zu), 'new[]')
   }
 
+  // C-PRUEFEN-TEMP / C-PRUEFEN-DANN-BENUTZEN: erst geprüft, dann benutzt (CERT FIO45-C)
+  for (const m of code.matchAll(C_PRUEF_RE)) {
+    const at = m.index ?? 0
+    if (!m[0].includes('::') && !freierAufruf(code, at)) continue
+    const args = argumente(code, paar, at + m[0].length - 1)
+    const name = schaelen(args[0]?.t ?? '')
+    if (!/^[A-Za-z_]\w*(?:(?:\.|->)\w+)*$/.test(name)) continue
+    const fn = fnBei(fns, at)
+    const bis = fn ? fn.ende : code.length
+    const temp = cTempNamen(text, code, paar, fn ? fn.start : 0, at).has(name)
+    for (const u of code.slice(at + m[0].length, bis).matchAll(C_BENUTZ_RE)) {
+      const wo = at + m[0].length + (u.index ?? 0)
+      if (!u[0].includes('::') && !freierAufruf(code, wo)) continue
+      const ua = argumente(code, paar, wo + u[0].length - 1)
+      const pfadArg = ua[/^fopen_s$|^_wfopen_s$|^_tfopen_s$/.test(u[1] ?? '') ? 1 : 0]
+      if (!pfadArg || schaelen(pfadArg.t) !== name) continue
+      const alle = ua.map(a => a.t).join(',')
+      const modus = /fopen/.test(u[1] ?? '') ? literalInhalt(code, text, ua[/_s$/.test(u[1] ?? '') ? 2 : 1] ?? { t: '', at: 0 }) : undefined
+      if (/\bCREATE_NEW\b|\bO_EXCL\b/.test(alle) || (modus !== undefined && modus.includes('x'))) continue
+      if (temp) {
+        melden(wo, 'C-PRUEFEN-TEMP', true,
+          `«${name}» liegt im Temp-Ordner, wird erst auf Vorhandensein geprüft und danach mit ${u[1]}() benutzt: dazwischen kann ein anderes Programm dort eine Datei oder Verknüpfung unterschieben (CERT FIO45-C, CWE-367). Exklusiv anlegen (CREATE_NEW, O_EXCL, fopen-Modus "wx") oder einen eigenen, zufälligen Unterordner nehmen.`,
+          `«${name}» is in the temp folder, is checked for existence and then used with ${u[1]}(): another program can plant a file or link there in between (CERT FIO45-C, CWE-367). Create it exclusively (CREATE_NEW, O_EXCL, fopen mode "wx") or use an own random subfolder.`)
+      } else {
+        melden(wo, 'C-PRUEFEN-DANN-BENUTZEN', false,
+          `«${name}» wird erst auf Vorhandensein geprüft und danach mit ${u[1]}() benutzt: dazwischen kann die Datei verschwinden oder ersetzt werden (CERT FIO45-C). Direkt öffnen und den Rückgabewert prüfen.`,
+          `«${name}» is checked for existence and then used with ${u[1]}(): the file can vanish or be replaced in between (CERT FIO45-C). Open it directly and check the return value.`)
+      }
+    }
+  }
+
   return funde.sort((a, b) => a.line - b.line || a.col - b.col)
+}
+
+// ---- C-PRUEFEN-*: Prüfaufrufe, Benutzungen und Pfade aus dem Temp-Ordner
+const C_PRUEF_RE = /\b(access|_access|_waccess|_access_s|_waccess_s|_taccess|PathFileExists|PathFileExistsA|PathFileExistsW|GetFileAttributes|GetFileAttributesA|GetFileAttributesW|stat|_stat|_stat64|_wstat|_wstat64|lstat)\s*\(|\b(?:std\s*::\s*)?filesystem\s*::\s*(exists)\s*\(|\bfs\s*::\s*(exists)\s*\(/g
+const C_BENUTZ_RE = /\b(fopen|_wfopen|_tfopen|fopen_s|_wfopen_s|_tfopen_s|freopen|CreateFile|CreateFileA|CreateFileW|DeleteFile|DeleteFileA|DeleteFileW|MoveFile|MoveFileA|MoveFileW|MoveFileEx|MoveFileExA|MoveFileExW|CopyFile|CopyFileA|CopyFileW|remove|_wremove|_tremove|unlink|_unlink|_wunlink|rename|_wrename|open|_open|_wopen|_topen)\s*\(/g
+const C_TEMP = /\bGetTempPath[AW]?\b|\bGetTempPath2[AW]?\b|\bGetTempFileName[AW]?\b|\b_?w?getenv(?:_s)?\s*\(\s*(?:L|u8)?"(?:TEMP|TMP|TMPDIR)"|\b_tgetenv\s*\(\s*_T\s*\(\s*"(?:TEMP|TMP)"|\btemp_directory_path\b|"\/tmp\//
+
+// Namen, die in der Funktion vor der Prüfung aus dem Temp-Ordner gefüllt werden. Markiert wird nur das ZIEL: die linke Seite einer
+// Zuweisung (char *t = getenv("TMP"), auto p = temp_directory_path() / "a") bzw. der Puffer, den eine Füllfunktion beschreibt
+// (GetTempPath(n, puffer): 2. Argument; GetTempFileName(…, ziel): 4.; strcpy, strcat, sprintf, PathCombine, StringCch… : 1.), wenn
+// die Quelle eine Temp-Quelle oder ein schon markierter Name ist (auch t.c_str(), t.data()). Zwei Runden für Ketten. Gegenprüfung
+// 30.11.2026: vorher markierte ein Satz alle seine Wörter (MAX_PATH, char …) und machte so fremde Pfade zu Temp-Pfaden.
+// Im Originaltext gesucht, weil die Temp-Quellen Texte sind ("TEMP", "/tmp/"); cmBereinigt lässt Längen und Zeilen gleich.
+const C_FUELLER: Record<string, number> = {
+  strcpy: 0, strcpy_s: 0, strncpy: 0, strncpy_s: 0, strcat: 0, strcat_s: 0, strncat: 0, strncat_s: 0, wcscpy: 0, wcscpy_s: 0,
+  wcscat: 0, wcscat_s: 0, _tcscpy: 0, _tcscpy_s: 0, _tcscat: 0, _tcscat_s: 0, lstrcpy: 0, lstrcpyA: 0, lstrcpyW: 0, lstrcat: 0,
+  lstrcatA: 0, lstrcatW: 0, sprintf: 0, sprintf_s: 0, snprintf: 0, _snprintf: 0, swprintf: 0, swprintf_s: 0, _stprintf: 0,
+  _stprintf_s: 0, StringCchCopy: 0, StringCchCopyA: 0, StringCchCopyW: 0, StringCchCat: 0, StringCchCatA: 0, StringCchCatW: 0,
+  StringCchPrintf: 0, StringCchPrintfA: 0, StringCchPrintfW: 0, PathCombine: 0, PathCombineA: 0, PathCombineW: 0, PathCchCombine: 0,
+  memcpy: 0, wmemcpy: 0, GetTempPath: 1, GetTempPathA: 1, GetTempPathW: 1, GetTempPath2: 1, GetTempPath2A: 1, GetTempPath2W: 1,
+  GetTempFileName: 3, GetTempFileNameA: 3, GetTempFileNameW: 3,
+}
+const C_FUELLER_RE = new RegExp(`\\b(${Object.keys(C_FUELLER).join('|')})\\s*\\(`, 'g')
+
+function cTempNamen(text: string, code: string, paar: Int32Array, von: number, bis: number): Set<string> {
+  const namen = new Set<string>()
+  const enthaelt = (a: number, b: number): boolean =>
+    C_TEMP.test(text.slice(a, b)) || [...code.slice(a, b).matchAll(/[A-Za-z_]\w*/g)].some(w => namen.has(w[0]))
+  for (let runde = 0; runde < 2; runde++) {
+    for (const m of code.slice(von, bis).matchAll(C_FUELLER_RE)) {
+      const at = von + (m.index ?? 0)
+      if (!freierAufruf(code, at)) continue
+      const args = argumente(code, paar, at + m[0].length - 1)
+      const zi = C_FUELLER[m[1] ?? ''] ?? 0
+      const ziel = schaelen(args[zi]?.t ?? '')
+      if (!/^[A-Za-z_]\w*$/.test(ziel)) continue
+      if ((/^GetTempPath/.test(m[1] ?? '')) || args.some((a, k) => k !== zi && enthaelt(a.at, a.at + a.t.length))) namen.add(ziel)
+    }
+    for (const m of code.slice(von, bis).matchAll(/([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?=(?!=)([^;{}]*)/g)) {
+      const rhs = m[2] ?? ''
+      const rhsAt = von + (m.index ?? 0) + m[0].length - rhs.length
+      if (enthaelt(rhsAt, rhsAt + rhs.length)) namen.add(m[1] ?? '')
+    }
+  }
+  return namen
 }
 
 // Faktoren eines Ausdrucks an binären * auf oberster Ebene; ein Ausdruck ohne * gibt einen Faktor.

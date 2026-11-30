@@ -4819,7 +4819,7 @@ const where = (f: Finding): string =>
 const OWN_CODES = new Set([
   'SEC-BEFEHL', 'SEC-EVAL', 'SEC-EXTRACT', 'SEC-GEHEIMNIS', 'SEC-INCLUDE', 'SEC-PFAD', 'SEC-PREGE', 'SEC-SQL', 'SEC-TLS',
   'SEC-UNSERIALIZE', 'SEC-WEITERLEITUNG', 'SEC-XSS', 'UNITY', 'UNREAL', 'UHT', 'GIT', HARD_CODE,
-  'HARMONY-UNPATCH', 'HARMONY-ID', 'HARMONY-STATISCH', 'PROCESS-START',
+  'HARMONY-UNPATCH', 'HARMONY-ID', 'HARMONY-STATISCH', 'HARMONY-PARAMETER', 'HARMONY-RUECKGABE', 'HARMONY-WIRKUNGSLOS', 'PROCESS-START',
   // pakete.ts: der Paketname steht im Text schon in «…»
   'PAKET-UNBEKANNT', 'PAKET-VERSION', 'PAKET-NAME',
 ])
@@ -5032,8 +5032,13 @@ export async function geloeschteWegraeumen($: any): Promise<number> {
     if (!da) weg.add(`${x.path.toLowerCase()}|${x.at}`)
   }
   if (weg.size === 0) return 0
-  for (const k of [...openErrors.keys()]) if (offen.some(x => weg.has(`${x.path.toLowerCase()}|${x.at}`) && same(x.path, k))) openErrors.delete(k)
   await safe(update($, logAtom, l => l.filter(x => !weg.has(`${x.path.toLowerCase()}|${x.at}`))))
+  // Erinnerungen nur für Dateien, die danach gar keinen Eintrag mehr haben: wurde eine inzwischen neu (rot) geschrieben, bleibt ihre
+  // Erinnerung wie ihr neuer Eintrag (Gegenprüfung 30.11.2026).
+  const rest = await read($, logAtom)
+  for (const k of [...openErrors.keys()]) {
+    if (offen.some(x => weg.has(`${x.path.toLowerCase()}|${x.at}`) && same(x.path, k)) && !rest.some(x => same(x.path, k))) openErrors.delete(k)
+  }
   return weg.size
 }
 

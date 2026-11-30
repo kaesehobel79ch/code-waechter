@@ -324,3 +324,28 @@ test('C-Muster: Zifferntrenner, rohe Texte und Zeichen verschieben nichts', () =
     '}',
   ])).toEqual(['C-PROCESS-START!@4'])
 })
+
+test('C-PRUEFEN: Temp-Pfad erst geprüft, dann geöffnet - rot; exklusiv still; anderer Pfad Hinweis (CERT FIO45-C)', () => {
+  // Erwartungen aus CERT FIO45-C (Beispiel "noncompliant": access, dann fopen) und der Lückenliste L18, nicht aus dem Code
+  const pr = (text: string) => cmusterBefunde(text, 'D:\\p\\a.c').filter(f => f.code.startsWith('C-PRUEFEN')).map(f => `${f.code}${f.schwer ? '!' : ''}@${f.line}`)
+  const T = 'C-PRUEFEN-TEMP'
+  const H = 'C-PRUEFEN-DANN-BENUTZEN'
+  // CERT FIO45-C, Beispiel "noncompliant": access, dann fopen
+  expect(pr('void f(void) {\n  char pfad[260];\n  GetTempPathA(260, pfad);\n  strcat(pfad, "a.txt");\n  if (access(pfad, F_OK) != 0) {\n    FILE *d = fopen(pfad, "w");\n  }\n}\n')).toEqual([`${T}!@6`])
+  // eine Stufe weiter gefüllt
+  expect(pr('void f(void) {\n  char t[260], p[260];\n  GetTempPathW(260, t);\n  PathCombineW(p, t, L"x");\n  if (!PathFileExistsW(p)) DeleteFileW(p);\n}\n')).toEqual([`${T}!@5`])
+  expect(pr('void f(void) {\n  const char *t = getenv("TMP");\n  if (_access(t, 0) == 0) remove(t);\n}\n')).toEqual([`${T}!@3`])
+  expect(pr('void f() {\n  auto p = std::filesystem::temp_directory_path() / "a";\n  if (!std::filesystem::exists(p)) { FILE *d = fopen(p.c_str(), "w"); }\n}\n')).toEqual([`${T}!@3`])
+  // exklusiv angelegt: still
+  expect(pr('void f(void) {\n  char p[260];\n  GetTempPathA(260, p);\n  if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) {\n    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);\n  }\n}\n')).toEqual([])
+  expect(pr('void f(void) {\n  char p[260];\n  GetTempPathA(260, p);\n  if (access(p, 0) != 0) { FILE *d = fopen(p, "wx"); }\n}\n')).toEqual([])
+  // anderer Pfad: Hinweis; anderer Name als der geprüfte: nichts; Kommentar: nichts
+  expect(pr('void f(const char *p) {\n  if (access(p, 0) == 0) remove(p);\n}\n')).toEqual([`${H}@2`])
+  expect(pr('void f(const char *p, const char *q) {\n  if (access(p, 0) == 0) remove(q);\n}\n')).toEqual([])
+  expect(pr('void f(const char *p) {\n  // if (access(p, 0) == 0) remove(p);\n}\n')).toEqual([])
+  // bewusste Stelle
+  expect(pr('void f(void) {\n  char p[260];\n  GetTempPathA(260, p);\n  if (access(p, 0) != 0) { FILE *d = fopen(p, "w"); } // code-waechter:ok SICHERHEIT Probe\n}\n')).toEqual([])
+  // Gegenprüfung 30.11.2026: eine gemeinsame Konstante (MAX_PATH) macht einen fremden Pfad nicht zum Temp-Pfad; über .c_str() weiter
+  expect(pr('void f(const char *ordner) {\n  char t[MAX_PATH];\n  GetTempPathA(MAX_PATH, t);\n  char p[MAX_PATH];\n  PathCombineA(p, ordner, "a.txt");\n  if (access(p, 0) == 0) remove(p);\n}\n')).toEqual([`${H}@6`])
+  expect(pr('void f() {\n  std::string t = std::filesystem::temp_directory_path().string();\n  char p[260];\n  strcpy_s(p, 260, t.c_str());\n  if (access(p, 0) == 0) remove(p);\n}\n')).toEqual([`${T}!@5`])
+})

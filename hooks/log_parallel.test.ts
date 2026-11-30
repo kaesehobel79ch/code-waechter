@@ -193,6 +193,53 @@ test('Parallel: Thread.Sleep - ohne async, im nicht-async Lambda, Task.Delay und
   expect(art(k, 'D:\\p\\a.cs')).toEqual([])
 })
 
+test('Prüfen dann benutzen: Temp-Ordner rot in C#, Python und JS; exklusiv angelegt still; sonst ohne try ein Hinweis', () => {
+  const pr = (text: string, file: string) => logParallelBefunde(text, file).filter(f => f.code.startsWith('PARALLEL-PRUEFEN')).map(f => `${f.code}${f.schwer ? '!' : ''}@${f.line}`)
+  const T = 'PARALLEL-PRUEFEN-TEMP'
+  const H = 'PARALLEL-PRUEFEN-DANN-BENUTZEN'
+  // C#: Pfad aus dem Temp-Ordner, erst geprüft, dann geschrieben
+  expect(pr(cs('    var p = Path.Combine(Path.GetTempPath(), "a.txt");\n    if (!File.Exists(p))\n      File.WriteAllText(p, "x");'), 'D:\\p\\a.cs')).toEqual([`${T}!@5`])
+  expect(pr(cs('    var p = Environment.GetEnvironmentVariable("TEMP") + "\\\\a.txt";\n    if (!File.Exists(p)) { using var s = new FileStream(p, FileMode.Create); }'), 'D:\\p\\a.cs')).toEqual([`${T}!@4`])
+  // auch in try bleibt das Unterschieben möglich: rot
+  expect(pr(cs('    var p = Path.GetTempPath() + "a";\n    try { if (File.Exists(p)) File.Delete(p); } catch (IOException) { }'), 'D:\\p\\a.cs')).toEqual([`${T}!@4`])
+  // exklusiv angelegt: still
+  expect(pr(cs('    var p = Path.Combine(Path.GetTempPath(), "a.txt");\n    if (!File.Exists(p)) { using var s = new FileStream(p, FileMode.CreateNew); }'), 'D:\\p\\a.cs')).toEqual([])
+  // eigener Ordner: nur Hinweis ohne try, mit try still
+  expect(pr(cs('    var p = Path.Combine(ordner, "a.txt");\n    if (File.Exists(p)) text = File.ReadAllText(p);'), 'D:\\p\\a.cs')).toEqual([`${H}@4`])
+  expect(pr(cs('    var p = Path.Combine(ordner, "a.txt");\n    try { if (File.Exists(p)) text = File.ReadAllText(p); } catch (IOException e) { Log(e); }'), 'D:\\p\\a.cs')).toEqual([])
+  // ein anderer Pfad als der geprüfte zählt nicht; nur Prüfen ohne Benutzen auch nicht
+  expect(pr(cs('    if (File.Exists(a)) File.ReadAllText(b);\n    if (File.Exists(c)) Log("da");'), 'D:\\p\\a.cs')).toEqual([])
+  // Python
+  expect(pr('import os, tempfile\ndef f():\n    p = os.path.join(tempfile.gettempdir(), "a.txt")\n    if not os.path.exists(p):\n        with open(p, "w") as h:\n            h.write("x")\n', 'D:\\p\\a.py')).toEqual([`${T}!@5`])
+  expect(pr('import os, tempfile\ndef f():\n    p = os.path.join(tempfile.gettempdir(), "a.txt")\n    if not os.path.exists(p):\n        with open(p, "x") as h:\n            h.write("x")\n', 'D:\\p\\a.py')).toEqual([])
+  expect(pr('import os\ndef f(p):\n    if os.path.exists(p):\n        os.remove(p)\n', 'D:\\p\\a.py')).toEqual([`${H}@4`])
+  expect(pr('import os\ndef f(p):\n    try:\n        if os.path.exists(p):\n            os.remove(p)\n    except OSError as e:\n        print(e)\n', 'D:\\p\\a.py')).toEqual([])
+  expect(pr('def f(pfad):\n    if pfad.exists():\n        return pfad.read_text()\n', 'D:\\p\\a.py')).toEqual([`${H}@3`])
+  // JavaScript
+  expect(pr("const os = require('os')\nfunction f() {\n  const p = os.tmpdir() + '/a.txt'\n  if (!fs.existsSync(p)) fs.writeFileSync(p, 'x')\n}\n", 'D:\\p\\a.js')).toEqual([`${T}!@4`])
+  expect(pr("function f() {\n  const p = os.tmpdir() + '/a.txt'\n  if (!fs.existsSync(p)) fs.writeFileSync(p, 'x', { flag: 'wx' })\n}\n", 'D:\\p\\a.js')).toEqual([])
+  // Prüfdateien nur Hinweis, bewusste Stelle still, Kommentare zählen nicht
+  expect(pr(cs('    var p = Path.GetTempPath() + "a";\n    if (!File.Exists(p)) File.WriteAllText(p, "x");'), 'D:\\p\\Tests\\a.cs')).toEqual([`${T}@4`])
+  expect(pr(cs('    var p = Path.GetTempPath() + "a";\n    if (!File.Exists(p)) File.WriteAllText(p, "x"); // code-waechter:ok SICHERHEIT Probe'), 'D:\\p\\a.cs')).toEqual([])
+  expect(pr(cs('    // if (File.Exists(p)) File.Delete(p);'), 'D:\\p\\a.cs')).toEqual([])
+  // Gegenprüfung 30.11.2026: eine Zuweisung in einer anderen Methode zählt nicht; eine =>-Methode endet an ihrer Anweisung
+  expect(pr('class K {\n  void A() { var p = Path.GetTempPath(); Log(p); }\n  void B(string p) { if (File.Exists(p)) File.Delete(p); }\n}\n', 'D:\\p\\a.cs')).toEqual([`${H}@3`])
+  expect(pr('import os, tempfile\ndef a():\n    pfad = os.path.join(tempfile.gettempdir(), "x")\ndef b(pfad):\n    if os.path.exists(pfad):\n        os.remove(pfad)\n', 'D:\\p\\a.py')).toEqual([`${H}@6`])
+  expect(pr('class K {\n  bool Da(string p) => File.Exists(p);\n  void Weg(string p) { File.Delete(p); }\n}\n', 'D:\\p\\a.cs')).toEqual([])
+  expect(pr('class K {\n  string Lies(string p) => File.Exists(p) ? File.ReadAllText(p) : "";\n}\n', 'D:\\p\\a.cs')).toEqual([`${H}@2`])
+  // ein Kommentar hinter der Zuweisung ist keine Herkunft
+  expect(pr('import os\ndef f(ordner):\n    p = os.path.join(ordner, "a.txt")  # nicht nach %TEMP%\n    if os.path.exists(p):\n        os.remove(p)\n', 'D:\\p\\a.py')).toEqual([`${H}@5`])
+  // weitere Temp-Quellen: process.env.TEMP, tempfile.mktemp, eine Zwischenvariable, Zuweisung mit Typangabe
+  expect(pr("function f() {\n  const p = process.env.TEMP + '/a.txt'\n  if (!fs.existsSync(p)) fs.writeFileSync(p, 'x')\n}\n", 'D:\\p\\a.js')).toEqual([`${T}!@3`])
+  expect(pr('import os, tempfile\ndef f():\n    p = tempfile.mktemp()\n    if not os.path.exists(p):\n        open(p, "w").close()\n', 'D:\\p\\a.py')).toEqual([`${T}!@5`])
+  expect(pr(cs('    var dir = Path.GetTempPath();\n    var p = Path.Combine(dir, "a.txt");\n    if (!File.Exists(p)) File.WriteAllText(p, "x");'), 'D:\\p\\a.cs')).toEqual([`${T}!@5`])
+  expect(pr("function f(): void {\n  const p: string = os.tmpdir() + '/a'\n  if (!fs.existsSync(p)) fs.writeFileSync(p, 'x')\n}\n", 'D:\\p\\a.ts')).toEqual([`${T}!@3`])
+  expect(pr('import os, tempfile\ndef f():\n    p: str = tempfile.gettempdir() + "/a"\n    if not os.path.exists(p):\n        os.remove(p)\n', 'D:\\p\\a.py')).toEqual([`${T}!@5`])
+  // ein eigener Unterordner mit Zufallsnamen ist die sichere Lösung: nicht rot (ohne try ein Hinweis)
+  expect(pr(cs('    var ordner = Path.Combine(Path.GetTempPath(), "X", Path.GetRandomFileName());\n    var p = Path.Combine(ordner, "a.txt");\n    if (File.Exists(p)) File.Delete(p);'), 'D:\\p\\a.cs')).toEqual([`${H}@5`])
+  expect(pr('import os, tempfile\ndef f():\n    d = tempfile.mkdtemp()\n    p = os.path.join(d, "a.txt")\n    if os.path.exists(p):\n        os.remove(p)\n', 'D:\\p\\a.py')).toEqual([`${H}@6`])
+})
+
 test('Regeln: Prüfdateien nur Hinweise, bewusste Stellen still, nur C#, Python und JS/TS', () => {
   const rot = cs('    _logger.LogInformation(Request.Query["a"]);')
   expect(art(rot, 'D:\\p\\Tests\\a.cs')).toEqual([`${L}@3:5`])

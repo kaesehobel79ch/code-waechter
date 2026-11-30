@@ -37,10 +37,9 @@
 // Bewusst NICHT eingebaut:
 //   - await in einem lock-Block: meldet schon der C#-Übersetzer als Fehler CS1996 ("Cannot await in the body of a lock statement",
 //     learn.microsoft.com, compiler-messages/async-await-errors, gelesen 29.11.2026).
-//   - Prüfen-dann-benutzen (CWE-367 TOCTOU: File.Exists/os.path.exists/fs.existsSync, danach Öffnen/Löschen desselben Pfads ohne
-//     try): gebaut und gemessen 29.11.2026, 317 Hinweise, davon 313 in echten eigenem Code (224 allein in einem Werkzeugordner)
-//     - Bauskripte, Probeprogramme und eigene Datenordner, in die kein zweiter Prozess dazwischen schreibt. Zu viele Fehlalarme,
-//     darum weggelassen (Auftrag: "nur wenn die Messung wenig Fehlalarme zeigt, sonst weglassen und begründen").
+//   - Prüfen-dann-benutzen als ROTE Regel für jeden Pfad: gemessen 29.11.2026 (Entwurf am Nachmittag 317, Neubau am Abend 379 Stellen in
+//     echten Code, 277 davon Python in Bauskripten und Probeprogrammen ohne zweiten Prozess). Seit dem Abend 29.11.2026 darum zweistufig
+//     (PARALLEL-PRUEFEN-TEMP rot, nur Temp-Ordner: 0 Funde in echten Code, 98 in Juliet CWE378/CWE379; sonst Hinweis), siehe unten.
 //
 // Kommentare und der Inhalt von Zeichenketten zählen nie (csBereinigt, jsBereinigt, pyBereinigt aus sicherheit.ts; in C# bleiben die
 // Löcher {…} interpolierter Texte $"…" als Code stehen, wie bei jsBereinigt). Zeilen der Vorverarbeitung (#if, #region) in C# zählen
@@ -877,6 +876,155 @@ function sleepInAsync(c: Ctx): void {
   }
 }
 
+// ---- PARALLEL-PRUEFEN-TEMP / PARALLEL-PRUEFEN-DANN-BENUTZEN (CWE-367 TOCTOU, CWE-377; CERT FIO45-C; 29.11.2026: "wieso fehlt
+// das noch", neu gebaut und enger gefasst als der Entwurf vom Nachmittag, der 313 Hinweise in Bauskripten gab):
+//   Fehler   Ein Pfad aus dem Temp-Ordner (GetTempPath, TEMP/TMP, tempfile.gettempdir, os.tmpdir, /tmp/) wird erst auf Vorhandensein
+//            geprüft und danach geöffnet, geschrieben, gelöscht oder verschoben: dazwischen kann jedes andere Programm dort eine Datei
+//            oder Verknüpfung unterschieben. Still nur mit exklusivem Anlegen (FileMode.CreateNew, open(…, 'x'), 'wx', O_EXCL).
+//   Hinweis  Sonst: geprüft, dann benutzt, ohne try um die Benutzung - verschwindet die Datei dazwischen, stürzt es ab.
+// Gleicher Pfad heisst: dieselbe Variable bzw. derselbe Ausdruck aus Namen und Punkten im Prüf- und im Benutzungsaufruf, im selben Block
+// (C#/JS) bzw. in derselben Funktion (Python), nach der Prüfung. Prüfdateien (PRUEF_PFAD) nur Hinweis.
+const PRUEF_AUFRUF: Record<Sprache, RegExp> = {
+  cs: /\bFile\s*\.\s*Exists\s*\(\s*(@?[A-Za-z_][\w.]*)\s*\)/g,
+  py: /\bos\s*\.\s*path\s*\.\s*(?:exists|isfile|lexists)\s*\(\s*([A-Za-z_][\w.]*)\s*\)|(?<![\w.])([A-Za-z_][\w.]*)\s*\.\s*(?:exists|is_file)\s*\(\s*\)|\bos\s*\.\s*access\s*\(\s*([A-Za-z_][\w.]*)\s*,/g,
+  js: /\bfs\s*\.\s*(?:existsSync|accessSync)\s*\(\s*([A-Za-z_$][\w.$]*)\s*[,)]/g,
+}
+const BENUTZEN: Record<Sprache, (x: string) => RegExp> = {
+  cs: x => new RegExp(`\\bFile\\s*\\.\\s*(?:Open|OpenRead|OpenWrite|OpenText|ReadAllText|ReadAllBytes|ReadAllLines|ReadLines|WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|Delete|Move|Copy|Create|CreateText|Replace)(?:Async)?\\s*\\(\\s*${x}\\s*[,)]|\\bnew\\s+(?:FileStream|StreamReader|StreamWriter)\\s*\\(\\s*${x}\\s*[,)]`, 'g'),
+  py: x => new RegExp(`(?<![\\w.])open\\s*\\(\\s*${x}\\s*[,)]|\\bos\\s*\\.\\s*(?:remove|unlink|rename|replace)\\s*\\(\\s*${x}\\s*[,)]|\\bshutil\\s*\\.\\s*(?:move|copy|copy2|copyfile)\\s*\\(\\s*${x}\\s*[,)]|(?<![\\w.])${x}\\s*\\.\\s*(?:open|read_text|read_bytes|write_text|write_bytes|unlink|rename|replace)\\s*\\(`, 'g'),
+  js: x => new RegExp(`\\bfs\\s*\\.\\s*(?:readFileSync|writeFileSync|appendFileSync|unlinkSync|renameSync|openSync|copyFileSync|readFile|writeFile|appendFile|unlink|rename|open|copyFile|createReadStream|createWriteStream)\\s*\\(\\s*${x}\\s*[,)]`, 'g'),
+}
+// Exklusiv angelegt, je Sprache (ein Text "x" als Inhalt ist kein Modus: gemessen 29.11.2026, File.WriteAllText(p, "x") galt sonst als
+// exklusiv). Python: der Modus von open/Path.open ist das zweite bzw. erste Argument oder mode=.
+const EXKLUSIV: Record<Sprache, RegExp> = {
+  cs: /\bFileMode\s*\.\s*CreateNew\b/,
+  py: /\bO_EXCL\b|^open\s*\(\s*[^,()]+,\s*(?:mode\s*=\s*)?['"][^'"]*x[^'"]*['"]|\.\s*open\s*\(\s*(?:mode\s*=\s*)?['"][^'"]*x[^'"]*['"]|\bmode\s*=\s*['"][^'"]*x[^'"]*['"]/,
+  js: /\bO_EXCL\b|\bflags?\s*:\s*['"]wx\+?['"]|,\s*['"]wx\+?['"]\s*\)/,
+}
+const TEMP_QUELLE = /\bGetTempPath\b|\bGetTempFileName\b|["'](?:TEMP|TMP|TMPDIR)["']|\$env:(?:TEMP|TMP)\b|%TEMP%|%TMP%|\btempfile\s*\.\s*(?:gettempdirb?|mktemp)\b|\bos\s*\.\s*tmpdir\b|\bprocess\s*\.\s*env\s*\.\s*(?:TEMP|TMP|TMPDIR)\b|["'`]\/tmp\/|\bSpecialFolder\s*\.\s*InternetCache\b/
+
+// Liegt die Stelle in einem try-Block (C#/JS) bzw. unter einem try: (Python, nach Einrückung)?
+function inTry(c: Ctx, pos: number): boolean {
+  if (c.sprache === 'py') {
+    const zeilen = c.code.slice(0, pos).split('\n')
+    let einr = (/^[ \t]*/.exec(zeilen[zeilen.length - 1] ?? '')?.[0].length) ?? 0
+    for (let i = zeilen.length - 2; i >= 0; i--) {
+      const z = zeilen[i] ?? ''
+      if (z.trim() === '') continue
+      const e = /^[ \t]*/.exec(z)?.[0].length ?? 0
+      if (e >= einr) continue
+      if (/^\s*try\s*:/.test(z)) return true
+      if (/^\s*(?:async\s+)?(?:def|class)\b/.test(z)) return false
+      einr = e
+    }
+    return false
+  }
+  let k = blockVon(c.bloecke, pos)
+  while (k >= 0) {
+    const b = c.bloecke[k]
+    if (!b) return false
+    if (/\btry\s*$/.test(b.kopf)) return true
+    k = b.eltern
+  }
+  return false
+}
+
+// Anfang der Funktion bzw. Methode, in der die Stelle liegt (C#: das Mitglied; JS: der innerste Block, dessen Kopf eine Funktion ist;
+// Python: die innerste def); ohne Funktion der Anfang der Datei. Gegenprüfung 30.11.2026: eine Zuweisung in einer ANDEREN Methode
+// machte den gleichnamigen Parameter zum Temp-Pfad.
+const JS_FUNKTION = /(?:\bfunction\b[^{]*|=>\s*|^\s*(?:(?:async|static|get|set|public|private|protected)\s+)*(?!(?:if|for|while|switch|catch|with|else)\b)[A-Za-z_$][\w$]*\s*\([^()]*\)\s*(?::\s*[^{}]*)?)$/
+function funktionsAnfang(c: Ctx, pos: number): number {
+  if (c.sprache === 'py') return c.defs[pyDefVon(c.defs, pos)]?.von ?? 0
+  if (c.sprache === 'cs') {
+    const b = c.bloecke[mitgliedVon(c, pos)]
+    return b ? kopfStart(b) : 0
+  }
+  let k = blockVon(c.bloecke, pos)
+  while (k >= 0) {
+    const b = c.bloecke[k]
+    if (!b) break
+    if (JS_FUNKTION.test(b.kopf)) return kopfStart(b)
+    k = b.eltern
+  }
+  return 0
+}
+
+// Ende des Suchbereichs: der innerste Block bzw. die def; steht die Prüfung in einem Ausdruck mit => (Methode oder Pfeilfunktion ohne
+// {}), nur diese Anweisung (Gegenprüfung 30.11.2026: sonst zählte das Benutzen in der nächsten Methode).
+function suchEnde(c: Ctx, at: number): number {
+  if (c.sprache === 'py') return c.defs[pyDefVon(c.defs, at)]?.bis ?? c.code.length
+  let s = at
+  while (s > 0 && !';{}'.includes(c.code[s - 1] ?? ';')) s--
+  if (c.code.slice(s, at).includes('=>')) return rhsEnde(c.code, at, c.sprache)
+  return c.bloecke[blockVon(c.bloecke, at)]?.zu ?? c.code.length
+}
+
+// Rechte Seite ohne Kommentar dahinter (Python #, sonst // und /*); Texte in Anführungszeichen bleiben (Gegenprüfung 30.11.2026:
+// p = os.path.join(ordner, "a")  # nicht nach %TEMP%  galt als Temp-Pfad).
+function ohneKommentar(s: string, sprache: Sprache): string {
+  let q = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (q !== '') {
+      if (ch === '\\') i++
+      else if (ch === q) q = ''
+      continue
+    }
+    if (ch === '"' || ch === "'" || (ch === '`' && sprache === 'js')) q = ch
+    else if (sprache === 'py' ? ch === '#' : ch === '/' && (s[i + 1] === '/' || s[i + 1] === '*')) return s.slice(0, i)
+  }
+  return s
+}
+
+// Herkunft aus dem Temp-Ordner: die letzte Zuweisung an den Namen davor in derselben Funktion (auch mit Typangabe: TypeScript
+// p: string = …, Python p: str = …), und von dort bis zu drei Zwischenvariablen weiter (dir = Path.GetTempPath(); p = Path.Combine(dir,
+// …)). Gesucht im Originaltext, weil die Quellen Texte sind ("TEMP", "/tmp/").
+// Ein eigener, zufällig benannter Unterordner bzw. eine so angelegte Datei ist die sichere Lösung (gemessen 30.11.2026: einem Programm
+// UpdateDienst legt Path.Combine(Path.GetTempPath(), "…", Path.GetRandomFileName()) an und galt sonst als rot).
+const ZUFALL = /\bGetRandomFileName\b|\bGuid\s*\.\s*NewGuid\b|\bCreateTempSubdirectory\b|\bmkdtemp(?:Sync)?\b|\btempfile\s*\.\s*(?:mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile)\b|\brandomUUID\b|\buuid\s*\.\s*uuid4\b/
+
+function ausTemp(c: Ctx, name: string, vor: number, tiefe = 0): boolean {
+  if (tiefe > 3) return false
+  const n = name.replace(/[.$]/g, '\\$&')
+  const von = funktionsAnfang(c, vor)
+  let rhs = ''
+  let rhsCode = ''
+  for (const m of c.code.slice(von, vor).matchAll(new RegExp(`(?<![\\w.$])${n}\\s*(?::\\s*[^=;\\n(){}]+?)?=(?![=>])`, 'g'))) {
+    const ab = von + (m.index ?? 0) + m[0].length
+    const ende = rhsEnde(c.code, ab, c.sprache)
+    rhs = ohneKommentar(c.text.slice(ab, ende), c.sprache)
+    rhsCode = c.code.slice(ab, ende)
+  }
+  if (ZUFALL.test(rhs)) return false
+  if (TEMP_QUELLE.test(rhs)) return true
+  for (const w of new Set(rhsCode.match(/[A-Za-z_$][\w$]*/g) ?? [])) if (w !== name && ausTemp(c, w, vor, tiefe + 1)) return true
+  return false
+}
+
+function pruefenDannBenutzen(c: Ctx): void {
+  for (const m of c.code.matchAll(PRUEF_AUFRUF[c.sprache])) {
+    const name = m[1] ?? m[2] ?? m[3]
+    if (name === undefined) continue
+    const at = m.index ?? 0
+    const ende = suchEnde(c, at)
+    const x = name.replace(/[.$]/g, '\\$&')
+    for (const u of c.code.slice(at + m[0].length, ende).matchAll(BENUTZEN[c.sprache](x))) {
+      const wo = at + m[0].length + (u.index ?? 0)
+      const satzEnde = rhsEnde(c.code, wo, c.sprache)
+      if (EXKLUSIV[c.sprache].test(c.text.slice(wo, satzEnde))) continue
+      if (ausTemp(c, name, at)) {
+        melden(c, wo, 'PARALLEL-PRUEFEN-TEMP', true,
+          `«${name}» liegt im Temp-Ordner, wird erst auf Vorhandensein geprüft und danach benutzt: dazwischen kann jedes andere Programm dort eine Datei oder Verknüpfung unterschieben (CWE-367). Exklusiv anlegen (FileMode.CreateNew, open(…, 'x'), 'wx') oder einen eigenen, zufälligen Unterordner nehmen.`,
+          `«${name}» is in the temp folder, is checked for existence and used afterwards: any other program can plant a file or link there in between (CWE-367). Create it exclusively (FileMode.CreateNew, open(…, 'x'), 'wx') or use an own random subfolder.`)
+      } else if (!inTry(c, wo)) {
+        melden(c, wo, 'PARALLEL-PRUEFEN-DANN-BENUTZEN', false,
+          `«${name}» wird erst auf Vorhandensein geprüft und danach ohne try benutzt: verschwindet die Datei dazwischen (anderes Programm, Virenscanner), bricht es ab. Direkt öffnen und den Fehler abfangen.`,
+          `«${name}» is checked for existence and then used without try: if the file vanishes in between (another program, a virus scanner), it fails. Open it directly and catch the error.`)
+      }
+    }
+  }
+}
+
 export function logParallelBefunde(text: string, file: string): SFund[] {
   const sprache = spracheVon(file)
   if (!sprache) return []
@@ -896,6 +1044,7 @@ export function logParallelBefunde(text: string, file: string): SFund[] {
     zeilen: text.split('\n'),
   }
   logEinschleusung(c)
+  pruefenDannBenutzen(c)
   if (sprache === 'cs') {
     parallelStatisch(c)
     doppeltGesperrt(c)
