@@ -267,22 +267,48 @@ const TSE_MISUSED_ROT = new Set(['conditional', 'spread', 'predicate'])
 // (werkzeuge.ts, exe tseslint\node_modules\typescript-eslint\dist\index.js): darum der feste Pfad "../tseslint/...". Ohne tsconfig.json
 // (CW_TSE_LOSE=1) prüft der Projektdienst die Datei allein; sonst gilt die tsconfig.json des Projekts. Erweiterungen von TypeScript lädt
 // der Projektdienst nicht (loadTypeScriptPlugins ist aus, createProjectService.js der Fassung gelesen).
-export const TSESLINT_KONFIG = [
-  "import tseslint from '../tseslint/node_modules/typescript-eslint/dist/index.js'",
-  "const lose = process.env.CW_TSE_LOSE === '1'",
-  'export default [',
-  '  {',
-  "    files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],",
-  '    languageOptions: {',
-  '      parser: tseslint.parser,',
-  "      parserOptions: { projectService: lose ? { allowDefaultProject: ['*.ts', '*.tsx', '*.mts', '*.cts'] } : true, tsconfigRootDir: process.cwd() },",
-  '    },',
-  "    plugins: { '@typescript-eslint': tseslint.plugin },",
-  `    rules: { '${TSE_FLOATING}': 'warn', '${TSE_MISUSED}': 'warn' },`,
-  '  },',
-  ']',
-  '',
-].join('\n')
+// regexp: eslint-plugin-regexp ist geladen (dann prüft dieselbe Einstellungsdatei auch die regulären Ausdrücke, REGEXP_REGELN).
+export function tseslintKonfig(regexp: boolean): string {
+  return [
+    "import tseslint from '../tseslint/node_modules/typescript-eslint/dist/index.js'",
+    ...(regexp ? [REGEXP_IMPORT] : []),
+    "const lose = process.env.CW_TSE_LOSE === '1'",
+    'export default [',
+    '  {',
+    "    files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],",
+    '    languageOptions: {',
+    '      parser: tseslint.parser,',
+    "      parserOptions: { projectService: lose ? { allowDefaultProject: ['*.ts', '*.tsx', '*.mts', '*.cts'] } : true, tsconfigRootDir: process.cwd() },",
+    '    },',
+    `    plugins: { '@typescript-eslint': tseslint.plugin${regexp ? ', regexp' : ''} },`,
+    `    rules: { '${TSE_FLOATING}': 'warn', '${TSE_MISUSED}': 'warn'${regexp ? `, ${regexpRegelnText()}` : ''} },`,
+    '  },',
+    ']',
+    '',
+  ].join('\n')
+}
+export const TSESLINT_KONFIG = tseslintKonfig(false)
+
+// ====================================================================================== Reguläre Ausdrücke: eslint-plugin-regexp
+// Geladen werden nur die Regeln der Gruppe "Possible Errors", die das Plugin selbst empfiehlt (meta.docs.category und configs.recommended
+// der Fassung 3.3.3, ausgelesen 01.12.2026); Stil- und Vereinfachungsregeln (prefer-w, sort-flags, no-useless-escape …) nicht. Alle als
+// Vorschlag: ob ein Ausdruck mit Rückverfolgung ohne Ende (no-super-linear-backtracking) ein Risiko ist, hängt davon ab, ob fremder Text
+// hineinkommt - das sieht die Regel nicht (wie no-unsanitized, register.tsx). Gemessen 01.12.2026: 136 JavaScript-Dateien der
+// Projektliste 0 Meldungen im eigenen Code (alle Meldungen in fremden Dateien unter Spiel-Mods\Werkzeug), 60
+// TypeScript-Dateien der eigenen Mods 203 Meldungen (158 no-super-linear-backtracking), Stichproben echt (überflüssige Lookaheads,
+// doppelte Alternativen, Rückverweis auf eine Gruppe, die nicht immer greift).
+export const REGEXP_REGELN = [
+  'no-contradiction-with-assertion', 'no-dupe-disjunctions', 'no-empty-alternative', 'no-empty-capturing-group', 'no-empty-character-class',
+  'no-empty-group', 'no-empty-lookarounds-assertion', 'no-escape-backspace', 'no-invalid-regexp', 'no-lazy-ends',
+  'no-misleading-capturing-group', 'no-misleading-unicode-character', 'no-missing-g-flag', 'no-optional-assertion',
+  'no-potentially-useless-backreference', 'no-super-linear-backtracking', 'no-useless-assertions', 'no-useless-backreference',
+  'no-useless-dollar-replacements', 'strict',
+]
+// Die Einstellungsdateien liegen im Ordner von ESLint, das Plugin im Werkzeugordner daneben (werkzeuge.ts, exe
+// regexp\node_modules\eslint-plugin-regexp\dist\index.js): darum der feste Pfad "../regexp/...".
+export const REGEXP_IMPORT = "import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'"
+export const regexpRegelnText = (): string => REGEXP_REGELN.map(r => `'regexp/${r}': 'warn'`).join(', ')
+export const istRegexpRegel = (id: string): boolean => id.startsWith('regexp/') && REGEXP_REGELN.includes(id.slice('regexp/'.length))
 
 // --no-inline-config: ein eslint-disable-Kommentar in der Datei schaltet keine Regel ab (Integrität der Prüfprogramme).
 export function tseslintArgs(node: string, eslint: string, config: string, file: string): string[] {
@@ -323,7 +349,7 @@ export function tseslintAuswerten(stdout: string, exitCode: number, file: string
     const regel = text(o.ruleId)
     const f: ZFund = { file, line: zahl(o.line), col: zahl(o.column), code: regel, text: text(o.message) }
     if (regel === TSE_FLOATING || (regel === TSE_MISUSED && TSE_MISUSED_ROT.has(text(o.messageId)))) fehler.push(f)
-    else if (regel === TSE_MISUSED) hinweise.push(f)
+    else if (regel === TSE_MISUSED || istRegexpRegel(regel)) hinweise.push(f)
   }
   return { fehler, hinweise }
 }

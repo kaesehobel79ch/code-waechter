@@ -18,7 +18,7 @@ import { istPruefdatei, testBetrug } from './testbetrug'
 import { clangTidyNeben } from './c_analyse'
 import type { CWerkzeuge } from './c_analyse'
 import {
-  DOPPEL_DATEI, PSA_SNIPPET, TSESLINT_KONFIG, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyArgs, mypyAuswerten, psaAuswerten, shellcheckArgs,
+  DOPPEL_DATEI, PSA_SNIPPET, REGEXP_IMPORT, analysatorStufe, istRegexpRegel, jscpdArgs, regexpRegelnText, tseslintKonfig, jscpdAuswerten, mypyArgs, mypyAuswerten, psaAuswerten, shellcheckArgs,
   shellcheckAuswerten, tseslintArgs, tseslintAuswerten, unityZeilen, vsthreadingZeilen,
 } from './zusatzwerkzeuge'
 import type { ZErgebnis } from './zusatzwerkzeuge'
@@ -3253,11 +3253,13 @@ async function checkTypeScript($: any, file: string, jsOnly = false): Promise<Ou
 // no-unreachable-loop: beide sind beim Laufen sicher falsch (Vergleich mit sich selbst, Schleife läuft höchstens einmal).
 const ESLINT_MEHR = ['array-callback-return', 'no-self-compare', 'no-template-curly-in-string', 'require-atomic-updates', 'no-unmodified-loop-condition',
   'no-constructor-return', 'no-promise-executor-return', 'no-unreachable-loop', 'no-useless-assignment']
-const eslintConfig = (plugin: boolean): string =>
+// regexp: eslint-plugin-regexp ist geladen (/waechter-werkzeuge install regexp; Regeln und Stufe: REGEXP_REGELN in zusatzwerkzeuge.ts).
+const eslintConfig = (plugin: boolean, regexp: boolean): string =>
   [
     "import js from '@eslint/js'",
     "import globals from 'globals'",
     ...(plugin ? ["import noUnsanitized from '../nounsanitized/index.js'"] : []),
+    ...(regexp ? [REGEXP_IMPORT] : []),
     'export default [',
     '  js.configs.recommended,',
     '  {',
@@ -3265,6 +3267,8 @@ const eslintConfig = (plugin: boolean): string =>
     "    languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.browser, ...globals.node } },",
     `    rules: { 'no-unused-vars': 'warn', 'no-undef': 'warn', 'prefer-const': 'warn', 'no-var': 'warn', eqeqeq: ['warn', 'smart'], ${ESLINT_MEHR.map(r => `'${r}': 'warn'`).join(', ')}${plugin ? ", 'no-unsanitized/method': 'warn', 'no-unsanitized/property': 'warn'" : ''} },`,
     '  },',
+    // eigener Block: die Zeilen davor bleiben, wie sie ohne regexp lauten
+    ...(regexp ? ['  {', '    plugins: { regexp },', `    rules: { ${regexpRegelnText()} },`, '  },'] : []),
     ']',
     '',
   ].join('\n')
@@ -3301,8 +3305,9 @@ async function eslintCheck($: any, file: string): Promise<DeepCheck> {
   if (!eslint || !node) return none
   const config = eslint.replace(/\\node_modules\\eslint\\bin\\eslint\.js$/i, '\\code-waechter.eslint.config.mjs')
   const plugin = (await toolPath($, 'nounsanitized')) !== undefined
+  const regexp = (await toolPath($, 'regexp')) !== undefined
   try {
-    await writeIfChanged($, config, eslintConfig(plugin))
+    await writeIfChanged($, config, eslintConfig(plugin, regexp))
   } catch {
     return { ...none, skipped: t('ESLint-Einstellungsdatei nicht schreibbar', 'ESLint config file not writable') }
   }
@@ -3320,10 +3325,11 @@ async function eslintCheck($: any, file: string): Promise<DeepCheck> {
     const out = { errors: [] as Finding[], hints: [] as Finding[] }
     for (const m of res.flatMap(x => x.messages)) {
       if (m.fatal || !m.ruleId) continue
-      // Die Mod lädt Kernregeln (Kleinbuchstaben und Bindestrich) und, falls geladen, die zwei Regeln von no-unsanitized. Einen
-      // anderen Namen kann nur die Datei selbst liefern (unbekannte Regel in einem eslint-Kommentar): er wird nicht als Code übernommen.
+      // Die Mod lädt Kernregeln (Kleinbuchstaben und Bindestrich) und, falls geladen, die zwei Regeln von no-unsanitized und die
+      // Regeln von eslint-plugin-regexp. Einen anderen Namen kann nur die Datei selbst liefern (unbekannte Regel in einem
+      // eslint-Kommentar): er wird nicht als Code übernommen.
       const id = String(m.ruleId)
-      const known = /^[a-z][a-z0-9-]{0,59}$/.test(id) || (plugin && ESLINT_PLUGIN_RULES.test(id))
+      const known = /^[a-z][a-z0-9-]{0,59}$/.test(id) || (plugin && ESLINT_PLUGIN_RULES.test(id)) || (regexp && istRegexpRegel(id))
       const f = { file, line: m.line ?? 0, col: m.column ?? 0, code: known ? id : 'ESLint', text: m.message }
       if (ESLINT_ERRORS.test(f.code) || (f.code === 'no-undef' && isModule)) out.errors.push(f)
       else out.hints.push(f)
@@ -3362,8 +3368,9 @@ async function tseslintCheck($: any, file: string): Promise<DeepCheck> {
   if (!eslint || !node || !ESLINT_JS.test(eslint)) return { ...none, skipped: t('typescript-eslint: ESLint oder Node.js fehlt', 'typescript-eslint: ESLint or Node.js missing') }
   const eslintDir = eslint.replace(ESLINT_JS, '')
   const config = `${eslintDir}\\code-waechter.tseslint.config.mjs`
+  const regexp = (await toolPath($, 'regexp')) !== undefined
   try {
-    await writeIfChanged($, config, TSESLINT_KONFIG)
+    await writeIfChanged($, config, tseslintKonfig(regexp))
   } catch {
     return { ...none, skipped: t('typescript-eslint: Einstellungsdatei nicht schreibbar', 'typescript-eslint: config file not writable') }
   }

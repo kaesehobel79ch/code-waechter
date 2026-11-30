@@ -364,7 +364,8 @@ test('Zusatzregeln JS: auch no-unsanitized/method ist ein Vorschlag mit Regelnam
 test('Zusatzregeln JS: ohne no-unsanitized läuft ESLint wie bisher, ein Plugin-Name aus der Datei wird nicht als Regel übernommen', VERTRAUT, async ($, on) => {
   withTemp(on)
   mock.clock(on)
-  const { geschrieben, laeufe } = eslintLauf(on, p => !/\\nounsanitized\\/i.test(p), 'no-unsanitized/method')
+  // "wie bisher" heisst ohne jedes Plugin; seit 01.12.2026 gibt es auch eslint-plugin-regexp (Werkzeug regexp), es fehlt hier ebenso.
+  const { geschrieben, laeufe } = eslintLauf(on, p => !/\\(?:nounsanitized|regexp)\\/i.test(p), 'no-unsanitized/method')
 
   const text = await write($, 'D:\\j\\y.js')
 
@@ -375,4 +376,97 @@ test('Zusatzregeln JS: ohne no-unsanitized läuft ESLint wie bisher, ein Plugin-
   for (const grenze of ['ESLint endete', 'ESLint lief nicht', 'ESLint-Einstellungsdatei', 'ESLint-Ausgabe']) expect(text).not.toContain(grenze)
   expect(text).not.toContain('no-unsanitized/method')
   expect(text).toContain('Zeile 2: ESLint «Unsafe assignment to innerHTML»')
+})
+
+// ====================================================================================== JS/TS: eslint-plugin-regexp
+// Vorgabe: Bauplan "höchstes Niveau" Stufe 2 Punkt 12 (ReDoS), 01.12.2026 "müssten beide geladen sein" nach seinem npm install.
+// Fassung 3.3.3, nur die vom Plugin empfohlenen Regeln der Gruppe "Possible Errors" (20, ausgelesen aus meta.docs.category und
+// configs.recommended 3.3.3), alle als Vorschlag; Paket über npm ci mit fester Sperrdatei aus registry.npmjs.org, ESLint nicht doppelt.
+const REGEXP_SOLL = [
+  'no-contradiction-with-assertion', 'no-dupe-disjunctions', 'no-empty-alternative', 'no-empty-capturing-group', 'no-empty-character-class',
+  'no-empty-group', 'no-empty-lookarounds-assertion', 'no-escape-backspace', 'no-invalid-regexp', 'no-lazy-ends',
+  'no-misleading-capturing-group', 'no-misleading-unicode-character', 'no-missing-g-flag', 'no-optional-assertion',
+  'no-potentially-useless-backreference', 'no-super-linear-backtracking', 'no-useless-assertions', 'no-useless-backreference',
+  'no-useless-dollar-replacements', 'strict',
+]
+
+test('Zusatzregeln: regexp 3.3.3 wird mit npm ci aus fester Sperrdatei geladen, ohne zweites ESLint, nach ESLint', () => {
+  const rx = TOOLS.find(d => d.id === 'regexp')
+  expect(rx?.version).toBe('3.3.3')
+  expect(rx?.exe).toBe('regexp\\node_modules\\eslint-plugin-regexp\\dist\\index.js')
+  expect(rx?.braucht).toEqual(['eslint'])
+  const q = rx?.quelle as { art: string; paket: string; lock: string; ohnePeer?: boolean }
+  expect(q.art).toBe('npm')
+  expect(q.ohnePeer).toBe(true)
+  expect(JSON.parse(q.paket)).toEqual({ private: true, dependencies: { 'eslint-plugin-regexp': '3.3.3' } })
+  const lock = JSON.parse(q.lock) as { packages: Record<string, { version?: string; resolved?: string; integrity?: string }> }
+  const pakete = Object.entries(lock.packages).filter(([n]) => n !== '')
+  expect(pakete.length).toBe(10)
+  expect(lock.packages['node_modules/eslint-plugin-regexp']?.version).toBe('3.3.3')
+  expect(lock.packages['node_modules/eslint']).toBeUndefined()
+  for (const [, p] of pakete) {
+    expect(p.resolved?.startsWith('https://registry.npmjs.org/')).toBe(true)
+    expect(p.integrity?.startsWith('sha512-')).toBe(true)
+  }
+})
+
+test('Zusatzregeln JS: mit regexp lädt die Einstellungsdatei das Plugin neben ESLint mit genau den 20 Regeln, Meldung ist ein Vorschlag', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  const { geschrieben } = eslintLauf(on, p => !/\\nounsanitized\\/i.test(p), 'regexp/no-super-linear-backtracking')
+
+  const text = await write($, 'D:\\j\\r.js')
+
+  expect(text).toContain('✔ «r.js»')
+  expect(text).not.toContain('✖')
+  expect(text).toContain('Zeile 2: regexp/no-super-linear-backtracking «Unsafe assignment to innerHTML»')
+  const konfig = geschrieben[KONFIG] ?? ''
+  expect(konfig).toContain("import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'")
+  expect(konfig).toContain('    plugins: { regexp },')
+  expect(konfig).not.toContain('noUnsanitized')
+  const geladen = [...konfig.matchAll(/'regexp\/([a-z-]+)': 'warn'/g)].map(m => m[1])
+  expect(geladen).toEqual(REGEXP_SOLL)
+  // Ganzer Text: die Datei ohne Plugins mit der Einbindung davor und dem eigenen Block dahinter (am echten Lauf belegt, 01.12.2026)
+  const regeln = REGEXP_SOLL.map(r => `'regexp/${r}': 'warn'`).join(', ')
+  const alt = ESLINT_ALT.split('\n')
+  expect(konfig).toBe(
+    [...alt.slice(0, 2), "import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'", ...alt.slice(2, -2),
+      '  {', '    plugins: { regexp },', `    rules: { ${regeln} },`, '  },', ']', ''].join('\n'),
+  )
+  // Stil-Regeln des Plugins bleiben aus
+  for (const stil of ['prefer-w', 'sort-flags', 'no-useless-escape', 'prefer-d']) expect(konfig).not.toContain(`regexp/${stil}`)
+})
+
+test('Zusatzregeln JS: mit beiden Plugins sind beide geladen, regexp in einem eigenen Block nach den übrigen Regeln', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  const { geschrieben } = eslintLauf(on, () => true, 'regexp/strict')
+
+  const text = await write($, 'D:\\j\\b.js')
+
+  expect(text).toContain('Zeile 2: regexp/strict «Unsafe assignment to innerHTML»')
+  const konfig = geschrieben[KONFIG] ?? ''
+  expect(konfig).toContain("    plugins: { 'no-unsanitized': noUnsanitized },")
+  expect(konfig).toContain("import noUnsanitized from '../nounsanitized/index.js'")
+  expect(konfig).toContain("import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'")
+  expect(konfig.indexOf('    plugins: { regexp },')).toBeGreaterThan(konfig.indexOf("'no-unsanitized/property': 'warn'"))
+  expect([...konfig.matchAll(/'regexp\/[a-z-]+': 'warn'/g)].length).toBe(20)
+})
+
+test('Zusatzregeln JS: eine regexp-Regel, die die Mod nicht lädt, oder ohne geladenes Plugin wird nicht als Regelname übernommen', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  eslintLauf(on, () => true, 'regexp/prefer-w')
+  const text = await write($, 'D:\\j\\s.js')
+  expect(text).not.toContain('regexp/prefer-w')
+  expect(text).toContain('Zeile 2: ESLint «Unsafe assignment to innerHTML»')
+})
+
+test('Zusatzregeln JS: ohne geladenes regexp wird eine regexp-Meldung aus der Datei nicht als Regelname übernommen', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  const { geschrieben } = eslintLauf(on, p => !/\\regexp\\/i.test(p), 'regexp/strict')
+  const text = await write($, 'D:\\j\\t.js')
+  expect(text).not.toContain('regexp/strict')
+  expect(geschrieben[KONFIG]).not.toContain('regexp')
 })

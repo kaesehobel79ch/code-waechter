@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { TOOLS } from './werkzeuge'
 import {
-  DOPPEL_DATEI, TSESLINT_KONFIG, UNT_ALLE, VSTHRD_ALLE, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyAuswerten, psaAuswerten, shellcheckArgs,
+  DOPPEL_DATEI, TSESLINT_KONFIG, UNT_ALLE, istRegexpRegel, tseslintKonfig, VSTHRD_ALLE, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyAuswerten, psaAuswerten, shellcheckArgs,
   shellcheckAuswerten, tseslintArgs, tseslintAuswerten, unityZeilen, vsthreadingZeilen,
 } from './zusatzwerkzeuge'
 
@@ -677,11 +677,114 @@ test('Welle 2 Rest TS: Einstellungsdatei lädt typescript-eslint neben ESLint, A
   expect(tseslintArgs('N', 'E', 'C', 'F')).toEqual(['N', 'E', '-c', 'C', '--format', 'json', '--no-warn-ignored', '--no-inline-config', 'F'])
 })
 
+// eslint-plugin-regexp 3.3.3 (01.12.2026): auch TypeScript-Dateien, mit derselben Einstellungsdatei wie typescript-eslint.
+test('Regexp TS: mit regexp lädt die tseslint-Einstellung das Plugin mit 20 Regeln, ohne bleibt sie wie bisher', () => {
+  const mit = tseslintKonfig(true)
+  expect(mit).toContain("import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'")
+  expect(mit).toContain("plugins: { '@typescript-eslint': tseslint.plugin, regexp },")
+  expect(mit).toContain("'regexp/no-super-linear-backtracking': 'warn'")
+  expect([...mit.matchAll(/'regexp\/[a-z-]+': 'warn'/g)].length).toBe(20)
+  expect(tseslintKonfig(false)).toBe(TSESLINT_KONFIG)
+  expect(TSESLINT_KONFIG).not.toContain('regexp')
+})
+
+// Stryker-Gegenprobe 01.12.2026 (stryker_gegenproben.py zusatzwerkzeuge.ts 271-356): eine fehlende Zeile der Einstellungsdatei
+// (export default, Klammern, files, parser) fiel keinem Prüfsatz auf. Darum der ganze Text, Zeichen für Zeichen; er ist an einem echten
+// Lauf belegt (ESLint 10.13.0, typescript-eslint 8.74.0, eslint-plugin-regexp 3.3.3: /^(a+)+$/ gemeldet, /^a+$/ still).
+const TSE_KOPF = [
+  "import tseslint from '../tseslint/node_modules/typescript-eslint/dist/index.js'",
+]
+const TSE_RUMPF = (plugins: string, regeln: string) => [
+  "const lose = process.env.CW_TSE_LOSE === '1'",
+  'export default [',
+  '  {',
+  "    files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],",
+  '    languageOptions: {',
+  '      parser: tseslint.parser,',
+  "      parserOptions: { projectService: lose ? { allowDefaultProject: ['*.ts', '*.tsx', '*.mts', '*.cts'] } : true, tsconfigRootDir: process.cwd() },",
+  '    },',
+  `    plugins: { '@typescript-eslint': tseslint.plugin${plugins} },`,
+  `    rules: { '@typescript-eslint/no-floating-promises': 'warn', '@typescript-eslint/no-misused-promises': 'warn'${regeln} },`,
+  '  },',
+  ']',
+  '',
+]
+const REGEXP_ZWANZIG = [
+  'no-contradiction-with-assertion', 'no-dupe-disjunctions', 'no-empty-alternative', 'no-empty-capturing-group', 'no-empty-character-class',
+  'no-empty-group', 'no-empty-lookarounds-assertion', 'no-escape-backspace', 'no-invalid-regexp', 'no-lazy-ends',
+  'no-misleading-capturing-group', 'no-misleading-unicode-character', 'no-missing-g-flag', 'no-optional-assertion',
+  'no-potentially-useless-backreference', 'no-super-linear-backtracking', 'no-useless-assertions', 'no-useless-backreference',
+  'no-useless-dollar-replacements', 'strict',
+].map(r => `'regexp/${r}': 'warn'`).join(', ')
+
+test('Regexp TS: die Einstellungsdatei ist mit und ohne regexp genau der am echten Lauf belegte Text', () => {
+  expect(tseslintKonfig(false)).toBe([...TSE_KOPF, ...TSE_RUMPF('', '')].join('\n'))
+  expect(tseslintKonfig(true)).toBe(
+    [...TSE_KOPF, "import regexp from '../regexp/node_modules/eslint-plugin-regexp/dist/index.js'", ...TSE_RUMPF(', regexp', `, ${REGEXP_ZWANZIG}`)].join('\n'),
+  )
+})
+
+test('Regexp TS: nur Namen mit dem Vorsatz regexp/ und einer geladenen Regel gelten als regexp-Regel', () => {
+  expect(istRegexpRegel('regexp/strict')).toBe(true)
+  expect(istRegexpRegel('abcdef/strict')).toBe(false)
+  expect(istRegexpRegel('strict')).toBe(false)
+  expect(istRegexpRegel('regexp/prefer-w')).toBe(false)
+})
+
+test('Regexp TS: Ausgabe mit Leerzeilen davor wird gelesen; kein JSON, keine Liste oder fremde Einträge zählen nicht; fremde Regel mit Meldungsart conditional still', () => {
+  const gut = tsAusgabe(TS_DATEI, [null, 5, 'x', tsMeldung('regexp/strict', 'x', 4), tsMeldung('andere/regel', 'conditional', 6)])
+  const z = tseslintAuswerten(`\n  ${gut}\n`, 0, TS_DATEI, gleich)
+  expect(z?.hinweise.map(f => `${f.code}@${f.line}`)).toEqual(['regexp/strict@4'])
+  expect(z?.fehler).toEqual([])
+  expect(tseslintAuswerten('kein JSON', 0, TS_DATEI, gleich)).toBeUndefined()
+  expect(tseslintAuswerten('{"filePath":"D:\\\\ts\\\\a.ts","messages":[]}', 0, TS_DATEI, gleich)).toBeUndefined()
+})
+
+test('Regexp TS: Meldungen der geladenen regexp-Regeln sind Vorschläge, nicht geladene still', () => {
+  const aus = tsAusgabe(TS_DATEI, [
+    tsMeldung('regexp/no-super-linear-backtracking', 'x', 4),
+    tsMeldung('regexp/no-useless-assertions', 'x', 5),
+    tsMeldung('regexp/prefer-w', 'x', 6),
+  ])
+  const z = tseslintAuswerten(aus, 0, TS_DATEI, gleich)
+  expect(z?.fehler).toEqual([])
+  expect(z?.hinweise.map(f => `${f.code}@${f.line}`)).toEqual(['regexp/no-super-linear-backtracking@4', 'regexp/no-useless-assertions@5'])
+})
+
 const TS_ESLINT = 'C:\\Werkzeuge\\eslint\\node_modules\\eslint\\bin\\eslint.js'
 function tsSpiel(on: On, da: (p: string) => boolean, ausgabe: () => string) {
   return spiel(on, 'export const a = 1\n', da, a => (a.includes('--no-inline-config') ? { ...done, stdout: ausgabe() } : undefined))
 }
 const ohneDoppel = (p: string): boolean => !/\\jscpd\\/i.test(p)
+
+// Stryker-Gegenprobe 01.12.2026 (register.tsx tseslintCheck): ob regexp geladen ist, prüfte kein Prüfsatz am Lauf selbst.
+for (const geladen of [true, false]) {
+  test(`Regexp TS: tseslint-Lauf ${geladen ? 'mit' : 'ohne'} geladenem regexp schreibt die Einstellung ${geladen ? 'mit' : 'ohne'} dem Plugin`, VERTRAUT, async ($, on) => {
+    withTemp(on)
+    mock.clock(on)
+    on('tool.call', () => toolAnswer as never)
+    on('fs.read', () => ({ value: 'export const a = 1\n' }))
+    on('fs.exists', (_$, e) => {
+      const p = String(e.path)
+      return { value: ohneDoppel(p) && !/tsconfig\.json$/i.test(p) && (geladen || !/\\regexp\\/i.test(p)) }
+    })
+    const geschrieben: Record<string, string> = {}
+    on('fs.write', (_$, e) => {
+      geschrieben[String(e.path)] = String(e.text)
+      return { value: undefined }
+    })
+    on('process.run', (_$, e) => {
+      const a = e.argv.map(String)
+      if (a[0] === 'cmd') return { value: { ...done, stdout: 'C:\\Temp\r\n' } }
+      if (a.includes('--no-inline-config')) return { value: { ...done, stdout: tsAusgabe(TS_DATEI, []) } }
+      return { value: done }
+    })
+
+    await write($, TS_DATEI)
+
+    expect(geschrieben['C:\\Werkzeuge\\eslint\\code-waechter.tseslint.config.mjs']).toBe(tseslintKonfig(geladen))
+  })
+}
 
 test('Welle 2 Rest TS: nicht abgewartete Promise macht ✖; ESLint über NODE_PATH, ohne tsconfig.json allein geprüft', VERTRAUT, async ($, on) => {
   withTemp(on)
