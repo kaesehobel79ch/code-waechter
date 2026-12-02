@@ -1904,7 +1904,14 @@ const SLOW_RULES = ['CA5390', 'CA5403']
 // Regeln, die "Recommended" im .NET-SDK nicht einschaltet (analysislevel_10_recommended.globalconfig im SDK 11.0.100 gelesen
 // 28.11.2026): Ressource nicht freigegeben (CA2000, CA2213), blockierender Aufruf in async (CA1849), Sperre auf ein schwaches Objekt
 // (CA2002, rot über CS_LOGIK_ROT). Gemessen an 39 Projekten: CA2000 60, CA1849 18, CA2213 12 - darum Vorschlag, nicht rot.
-const ANALYSIS_MEHR = ['CA2000', 'CA2213', 'CA1849', 'CA2002'].map(r => `dotnet_diagnostic.${r}.severity = warning`)
+// CA2000 verfolgt Objekte über Aufrufe hinweg; die Kette ist auf je einen Aufruf begrenzt. Gemessen 02.12.2026 an einem
+// Prüfprojekt (1,4 MB Hauptprogramm ohne Methoden): ohne Grenze 206 s (CA2000 allein 186 s, Abbruch an der Zeitgrenze), mit Grenze
+// 109 s und dieselben 90 Fundstellen. Ganz ohne Rechnung über Aufrufe wären es 83 s, aber nur noch 3 Fundstellen.
+const ANALYSIS_MEHR = [
+  ...['CA2000', 'CA2213', 'CA1849', 'CA2002'].map(r => `dotnet_diagnostic.${r}.severity = warning`),
+  'dotnet_code_quality.CA2000.max_interprocedural_method_call_chain = 1',
+  'dotnet_code_quality.CA2000.max_interprocedural_lambda_or_local_function_call_chain = 1',
+]
 const ANALYSIS_LIMITED = [...SLOW_RULES.flatMap(r => [
   `dotnet_code_quality.${r}.interprocedural_analysis_kind = None`,
   `dotnet_code_quality.${r}.excluded_symbol_names = <Main>$`,
@@ -2043,7 +2050,8 @@ function dotnetBuild($: any, project: string, base: string, props: string[], res
       '-p:UseSharedCompilation=false', '-p:PreBuildEvent=', '-p:PostBuildEvent=', `-p:IntermediateOutputPath=${base}/obj/`, `-p:OutDir=${base}/out/`,
       ...props, project,
     ],
-    { cwd: dirName(project), env: { DOTNET_CLI_UI_LANGUAGE: 'en', VSLANG: '1033', DOTNET_NOLOGO: '1', DOTNET_CLI_TELEMETRY_OPTOUT: '1' }, timeoutMs: 180000 },
+    // Zeitgrenze 210 s: ein Prüfprojekt mit 1,4 MB Hauptprogramm brauchte 206 s ohne Grenze und brach bei 180 s ab.
+    { cwd: dirName(project), env: { DOTNET_CLI_UI_LANGUAGE: 'en', VSLANG: '1033', DOTNET_NOLOGO: '1', DOTNET_CLI_TELEMETRY_OPTOUT: '1' }, timeoutMs: 210000 },
   )
 }
 

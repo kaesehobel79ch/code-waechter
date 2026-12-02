@@ -184,7 +184,9 @@ test('Zusatzregeln C#: ist Meziantou geladen, liest der Bau die DLL je Roslyn-Fa
   expect(regeln).not.toContain('severity = none')
   expect(regeln).not.toContain('MA0155')
   // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") kommen 4 Zeilen dazu: CA2000, CA2213, CA1849, CA2002 eingeschaltet.
-  expect(regeln.trim().split('\n').length).toBe(16)
+  // Seit 02.12.2026 (Prüfung schneller) 2 Zeilen für die kurze Aufrufkette von CA2000.
+  expect(regeln).toContain('dotnet_code_quality.CA2000.max_interprocedural_method_call_chain = 1')
+  expect(regeln.trim().split('\n').length).toBe(18)
 })
 
 test('Zusatzregeln C#: ohne geladenes Meziantou und ohne none.editorconfig bleibt der Bau wie bisher (Gegenprobe)', VERTRAUT, async ($, on) => {
@@ -210,7 +212,8 @@ test('Zusatzregeln C#: ohne geladenes Meziantou und ohne none.editorconfig bleib
     expect(s.props).not.toContain('meziantou')
     expect(s.regeln).not.toContain('MA0')
     // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") kommen 4 Zeilen dazu: CA2000, CA2213, CA1849, CA2002 eingeschaltet.
-    expect(s.regeln.trim().split('\n').length).toBe(9)
+    // Seit 02.12.2026 (Prüfung schneller) 2 Zeilen für die kurze Aufrufkette von CA2000.
+    expect(s.regeln.trim().split('\n').length).toBe(11)
   }
 })
 

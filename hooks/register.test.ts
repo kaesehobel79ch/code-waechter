@@ -4954,18 +4954,21 @@ test('C#-Bau: CA5390 und CA5403 bleiben an, ohne Rechnung über Methodengrenzen 
   expect(regeln).not.toContain('severity = none')
   // Seit 28.11.2026 (Lückenliste Welle 1, "Beides ja") schaltet die Datei dazu CA2000, CA2213, CA1849 und CA2002 ein: 5 + 4 Zeilen.
   for (const r of ['CA2000', 'CA2213', 'CA1849', 'CA2002']) expect(regeln).toContain(`dotnet_diagnostic.${r}.severity = warning`)
-  expect(regeln.trim().split('\n').length).toBe(9)
+  // Seit 02.12.2026: CA2000 verfolgt Objekte über höchstens einen Aufruf (Prüfprojekt 206 s -> 109 s, gleiche Funde): 9 + 2 Zeilen.
+  expect(regeln).toContain('dotnet_code_quality.CA2000.max_interprocedural_method_call_chain = 1')
+  expect(regeln).toContain('dotnet_code_quality.CA2000.max_interprocedural_lambda_or_local_function_call_chain = 1')
+  expect(regeln.trim().split('\n').length).toBe(11)
 })
 
 test('C#-Bau: hängt der Bau bis zur Zeitgrenze, übersetzt der Wächter ohne CA5390/CA5403 neu und sagt das offen; ein anderer Fehler baut nicht neu (Gegenprobe)', VERTRAUT, async ($, on) => {
   withTemp(on)
-  // Eigene Uhr: der erste Bau "dauert" 200 s und wird abgebrochen (wie an der Zeitgrenze von 180 s).
+  // Eigene Uhr: der erste Bau "dauert" 220 s und wird abgebrochen (wie an der Zeitgrenze von 210 s).
   let jetzt = 1_000_000
   on('clock.now', () => ({ value: jetzt }))
   let haengen = true
   const { geschrieben, baue } = bauProjekt(on, (_a, nr) => {
     if (nr === 1 && haengen) {
-      jetzt += 200_000
+      jetzt += 220_000
       return { deny: 'abgebrochen' }
     }
     if (nr === 1) return { deny: 'dotnet fehlt' }
@@ -5484,7 +5487,7 @@ test('C# allein: hängt der Lauf an CA5390/CA5403, läuft er ohne die zwei neu u
   const { geschrieben } = loseBau(on, () => [], () => {
     nr++
     if (nr === 1) {
-      jetzt += 200_000
+      jetzt += 220_000 // über der Zeitgrenze von 210 s
       return { deny: 'abgebrochen' }
     }
     return { value: done }
