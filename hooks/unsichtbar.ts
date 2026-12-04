@@ -1,6 +1,8 @@
 // Unsichtbare Unicode-Zeichen (27.11.2026, Bauplan "Alle drei Stufen"): Zeichen, die im Editor nichts oder etwas anderes zeigen,
 // als Übersetzer und KI lesen. Gilt für jede Textdatei (auch .md, .txt, .json, also CLAUDE.md, Skills und Regeldateien) und auch für
-// Prüfdateien; eine bewusste Stelle trägt "code-waechter:ok SICHERHEIT" in der Zeile.
+// Prüfdateien. Seit dem Sicherheitsscan vom 02.12.2026 (F11) gibt es keine Ausnahme-Marke mehr: die Markierung stünde in
+// derselben Zeile wie das versteckte Zeichen und wäre selbst Teil des Angriffs. Wer ein solches Zeichen braucht, schreibt es als
+// Escape (Backslash, u200B).
 //
 // Belege (gelesen 27.11.2026):
 //   Trojan Source, CVE-2021-42574 (https://trojansource.codes/): Richtungs-Steuerzeichen ordnen Quelltext für das Auge um, der
@@ -9,10 +11,12 @@
 //     versteckte Anweisungen an KI-Assistenten in Regeldateien über Nullbreite-Zeichen und Richtungszeichen.
 //   Microsoft, 03.09.2026 (https://www.microsoft.com/en-us/security/blog/2026/09/03/ascii-smuggling-crosses-over-from-ai-prompt-injection-to-phishing-evasion/):
 //     ASCII-Smuggling mit Unicode-Tags U+E0000-U+E007F; die Flaggen von England, Schottland und Wales brauchen diese Tags.
-//   UTS #51 Abschnitt 1.4.5 und Annex C.1 (https://www.unicode.org/reports/tr51/) und UTS #35 (unicode_subdivision_id = Region
-//     alpha{2}|digit{3} plus alphanum{1,4}): eine gültige Flaggen-Folge ist U+1F3F4, 3 bis 7 Tag-Ziffern oder kleine Tag-Buchstaben
-//     (U+E0030-U+E0039, U+E0061-U+E007A) und U+E007F. Nur genau diese Folge bleibt still: Tag-Leerzeichen, grosse Tag-Buchstaben oder ein
-//     langer Text zwischen U+1F3F4 und U+E007F wären versteckter Text in einer "Flagge".
+//   UTS #51 Abschnitt 1.4.5 und Annex C.1 (https://www.unicode.org/reports/tr51/): als Emoji empfohlen sind nur die drei
+//     Flaggen-Folgen U+1F3F4 + Tags "gbeng", "gbsct" oder "gbwls" + U+E007F (England, Schottland, Wales). Nur genau diese bleiben
+//     still (Sicherheitsscan 02.12.2026, F25): jede andere Tag-Folge zwischen U+1F3F4 und U+E007F wäre versteckter Text in einer "Flagge".
+//   Unicode DerivedCoreProperties, Default_Ignorable_Code_Point: Zeichen, die ohne eigene Darstellung bleiben; dazu die Füllzeichen
+//     U+115F, U+1160, U+3164, U+FFA0 und die Zeilentrenner U+2028/U+2029 (Sicherheitsscan 02.12.2026, F21). Das weiche
+//     Trennzeichen U+00AD bleibt still (Entscheid 04.12.2026: es steht in deutschen Texten und zeigt sich am Zeilenende).
 //
 // Text in Zeichenketten und Kommentaren zählt hier mit (anders als bei den übrigen Mustern): genau dort verstecken die Angriffe ihre
 // Zeichen. Je Zeile höchstens ein Fund (das erste Zeichen); die Spalte zählt wie bei den übrigen Mustern in Stellen des JavaScript-Texts
@@ -25,29 +29,30 @@
 // still; Emoji-Folgen mit U+200D und Flaggen kamen in den Ordnern nicht vor (nur durch die Prüfsätze belegt).
 
 import { t } from './i18n'
-import { OK_SICHER } from './sicherheit'
 import type { SFund } from './sicherheit'
 
 type Art = 'richtung' | 'tag' | 'bom' | 'nullbreite'
 
-// Alle Zeichen der Regel: Richtungs-Steuerzeichen, Nullbreite-Zeichen, unsichtbare Rechenzeichen, U+FEFF und die Unicode-Tags;
-// seit 28.11.2026 auch die Richtungsmarken U+200E/U+200F und U+061C (unsichtbar, ändern die Anzeige der Nachbarzeichen; Gegenprüfungen).
-const KANDIDAT = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu
-// Gültige Flaggen-Folge nach UTS #51 Annex C.1 (siehe Kopf).
-const FLAGGE = /\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]{3,7}\u{E007F}/gu
-// Nachbarn, neben denen U+200C/U+200D zu einer Emoji-Folge gehören: Emoji, Hautfarbe (U+1F3FB-U+1F3FF), Variationszeichen.
-const EMOJI_NACHBAR = /^(?:\p{Extended_Pictographic}|\p{Emoji_Modifier}|[\uFE0E\uFE0F])$/u
+// Alle Zeichen der Regel: jedes Default_Ignorable_Code_Point-Zeichen (Richtungs-Steuerzeichen, Nullbreite-Zeichen, Variationszeichen,
+// unsichtbare Rechenzeichen, U+FEFF, Unicode-Tags), dazu Füllzeichen, U+061C und die Zeilentrenner U+2028/U+2029.
+const KANDIDAT = /[\p{Default_Ignorable_Code_Point}\u061C\u115F\u1160\u3164\uFFA0\u2028\u2029]/gu
+// Die drei empfohlenen Flaggen-Folgen nach UTS #51 Annex C.1 (siehe Kopf).
+const FLAGGE = /\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}/gu
+// Ein Emoji, nach dem U+FE0E/U+FE0F und U+200C/U+200D stehen dürfen; auch die Hautfarbe U+1F3FB-U+1F3FF (Frau mit Hautfarbe und
+// U+200D vor dem Laptop).
+const EMOJI = /^(?:\p{Extended_Pictographic}|\p{Emoji_Modifier})$/u
+const VARIATION = (cp: number): boolean => cp === 0xfe0e || cp === 0xfe0f
 
 function artVon(cp: number): Art {
   if ((cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp === 0x200e || cp === 0x200f || cp === 0x061c) return 'richtung'
-  if (cp >= 0xe0000) return 'tag'
+  if (cp >= 0xe0000 && cp <= 0xe007f) return 'tag'
   if (cp === 0xfeff) return 'bom'
   return 'nullbreite'
 }
 
 const hex = (cp: number): string => cp.toString(16).toUpperCase().padStart(4, '0')
 
-// Das Zeichen direkt vor einer Stelle (ein Ersatzpaar zählt als ein Zeichen) und das Zeichen an einer Stelle.
+// Das Zeichen direkt vor einer Stelle (ein Ersatzpaar zählt als ein Zeichen).
 function zeichenVor(text: string, at: number): string {
   if (at <= 0) return ''
   const unten = text.charCodeAt(at - 1)
@@ -56,11 +61,6 @@ function zeichenVor(text: string, at: number): string {
     if (oben >= 0xd800 && oben <= 0xdbff) return text.slice(at - 2, at)
   }
   return text.slice(at - 1, at)
-}
-
-function zeichenAb(text: string, at: number): string {
-  const cp = text.codePointAt(at)
-  return cp === undefined ? '' : String.fromCodePoint(cp)
 }
 
 function meldung(art: Art, cp: number): string {
@@ -105,14 +105,15 @@ export function unsichtbareZeichen(text: string, _file: string): SFund[] {
     bisher = at
     if (zeile === letzteFundZeile) continue
     const cp = m[0].codePointAt(0) ?? 0
+    // Weiches Trennzeichen: bleibt still (siehe Kopf).
+    if (cp === 0xad) continue
     if (cp === 0xfeff && at === 0) continue
-    if (cp >= 0xe0000 && flaggenTags.has(at)) continue
-    if ((cp === 0x200c || cp === 0x200d) && (EMOJI_NACHBAR.test(zeichenVor(text, at)) || EMOJI_NACHBAR.test(zeichenAb(text, at + 1)))) continue
-    const ende = text.indexOf('\n', at)
-    if (OK_SICHER.test(text.slice(zeilenStart, ende === -1 ? text.length : ende))) {
-      letzteFundZeile = zeile
-      continue
-    }
+    if (cp >= 0xe0000 && cp <= 0xe007f && flaggenTags.has(at)) continue
+    const vor = zeichenVor(text, at)
+    // U+FE0E/U+FE0F direkt nach einem Emoji (Herz mit U+FE0F) oder in einer Tastenkappe (Ziffer, #, * mit U+FE0F und U+20E3).
+    if (VARIATION(cp) && (EMOJI.test(vor) || (/^[0-9#*]$/.test(vor) && text.charCodeAt(at + 1) === 0x20e3))) continue
+    // U+200C/U+200D direkt nach einem Emoji, auch nach dessen Variationszeichen (Regenbogenflagge: U+1F3F3 U+FE0F U+200D U+1F308).
+    if ((cp === 0x200c || cp === 0x200d) && (EMOJI.test(vor) || (VARIATION(vor.codePointAt(0) ?? 0) && EMOJI.test(zeichenVor(text, at - 1))))) continue
     letzteFundZeile = zeile
     funde.push({ line: zeile, col: at - zeilenStart + 1, code: 'UNSICHTBAR', schwer: true, scanner: t('Muster', 'pattern'), text: meldung(artVon(cp), cp) })
   }

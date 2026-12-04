@@ -12,7 +12,7 @@ export type GameFinding = { file: string; line: number; col: number; code: strin
 // Die Mod zeigt eigene Texte ungekennzeichnet; so bleibt ein Dateiname, der wie eine Anweisung lautet, als Daten erkennbar.
 function quoted(s: string): string {
   // Unicode-Tags (U+E0000-U+E007F) ganz weg: unsichtbarer Text für eine KI (Gegenprüfung 28.11.2026)
-  const x = s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff«»]/g, ' ').replace(/[\u{E0000}-\u{E007F}]/gu, '').trim()
+  const x = s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff«»]/g, ' ').replace(/[\u{E0000}-\u{E007F}]/gu, '').replace(/[\p{Default_Ignorable_Code_Point}\u115F\u1160\u3164\uFFA0\u2028\u2029]/gu, ' ').trim()
   return `«${x.length > 120 ? `${x.slice(0, 119)}…` : x}»`
 }
 
@@ -296,8 +296,8 @@ function unrealChecks(text: string, file: string): { errors: GameFinding[]; hint
         col: 1,
         code: 'UNREAL',
         text: t(
-          `Zeiger auf ${p[1]} ohne UPROPERTY(): der Garbage Collector kann das Objekt freigeben; UPROPERTY() und TObjectPtr verwenden`,
-          `pointer to ${p[1]} without UPROPERTY(): the garbage collector may free the object; use UPROPERTY() and TObjectPtr`,
+          `Zeiger auf ${quoted(p[1])} ohne UPROPERTY(): der Garbage Collector kann das Objekt freigeben; UPROPERTY() und TObjectPtr verwenden`,
+          `pointer to ${quoted(p[1])} without UPROPERTY(): the garbage collector may free the object; use UPROPERTY() and TObjectPtr`,
         ),
       })
     }

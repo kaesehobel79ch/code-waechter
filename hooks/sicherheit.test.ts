@@ -4,7 +4,7 @@ import {
   cMuster, geheimMuster, jsMuster, musterBefunde, pyPfadMuster, rein, scannen, scannenOrdner, scannerFuer,
 } from './sicherheit'
 import type { Lauf, Umgebung } from './sicherheit'
-import { KOPIER_AB, KOPIER_BEFEHL, kopierAufruf, spiegelZielOk, utf8Laenge, zeilenVon } from './sicherheit'
+import { FUNDE_MAX, KOPIER_AB, KOPIER_BEFEHL, dazu, einbindungGrund, fremdeEinbindung, hatEmbed, kopierAufruf, spiegelZielOk, utf8Laenge, zeilenVon } from './sicherheit'
 
 // Ausgabe von DevSkim 1.0.90, gemessen am 20.11.2026 an einer Probedatei (Format -o "%L|%C|%S|%R|%N"; Spalte 0-basiert).
 const DEVSKIM_ECHT = [
@@ -781,4 +781,173 @@ test('rein: Unicode-Tags fallen ganz weg, die Richtungsmarken U+200E/U+200F werd
 // Schlussprüfung 28.11.2026: auch U+061C (ARABIC LETTER MARK) und U+180E sind unsichtbar und gehören weg.
 test('rein: U+061C und U+180E werden zu Leerzeichen', () => {
   expect(rein(`a${String.fromCodePoint(0x061c)}b${String.fromCodePoint(0x180e)}c`)).toBe('a b c')
+})
+
+// Sicherheitsscan 02.12.2026 (F5, F6, F13-F16): Einbindungen, die aus dem Projekt hinaus zeigen (UNC: Windows meldet sich dort mit
+// der Anmeldung des Benutzers an), und #embed. Erwartung aus dem Bauplan_Sicherheitsscan_2026-12-02.txt, Schritt B0.
+test('fremdeEinbindung: UNC, Gerät und Laufwerkspfad in #include, #import, AssemblyKeyFile, MASM INCLUDE, #r und Import werden erkannt', () => {
+  const rot = [
+    '#include "\\\\srv\\x\\a.h"',
+    '#include <//srv/x/a.h>',
+    '#  include "C:\\fremd\\a.h"',
+    '#import "\\\\?\\C:\\x.tlb"',
+    '[assembly: AssemblyKeyFile(@"\\\\srv\\k.snk")]',
+    '<Assembly: AssemblyKeyFile("\\\\srv\\k.snk")>',
+    'INCLUDE \\\\srv\\a.inc',
+    'includelib d:/x/a.lib',
+    'include "C:\\fremd\\a.inc"',
+    '#r @"\\\\srv\\a.dll"',
+    '#load "\\\\srv\\a.fsx"',
+    '<Import Project="\\\\srv\\a.props" />',
+    '#embed "C:\\geheim.txt"',
+  ]
+  for (const z of rot) expect([z, fremdeEinbindung(`int a;\n${z}\n`)?.startsWith('Zeile 2: ')]).toEqual([z, true])
+  expect(fremdeEinbindung('#include "\\\\srv\\a.h"')).toBe('Zeile 1: \\\\srv\\a.h')
+})
+
+test('fremdeEinbindung: Einbindungen im Projekt und normale Pfade in Text bleiben still', () => {
+  for (const z of [
+    '#include "sub\\a.h"', '#include <stdio.h>', '#include "../a.h" // \\\\srv steht nur im Kommentar',
+    '#import <Foundation/Foundation.h>', 'var p = "\\\\srv\\x";', 'include "a.inc"', '#region Teil', '#if DEBUG',
+    'string s = "C:\\x";',
+  ]) expect([z, fremdeEinbindung(z)]).toEqual([z, undefined])
+})
+
+test('hatEmbed: #embed und __has_embed werden erkannt, sonst nicht', () => {
+  expect(hatEmbed('const char d[] = {\n#embed "a.bin"\n};')).toBe(true)
+  expect(hatEmbed('#if __has_embed("a.bin")\n#endif')).toBe(true)
+  expect(hatEmbed('#include "a.h"\nint embed = 1;')).toBe(false)
+})
+
+test('einbindungGrund: fremde Einbindung in «», #embed und Signaturschlüssel sperren, normaler Code nicht', () => {
+  expect(einbindungGrund('#include "\\\\srv\\a.h"')).toBe('Einbindung zeigt aus dem Projekt hinaus: «Zeile 1: \\\\srv\\a.h» (Ordner nicht freigegeben)')
+  expect(einbindungGrund('#embed "a.bin"')?.startsWith('#embed ausserhalb freigegebener Ordner')).toBe(true)
+  expect(einbindungGrund('<Assembly: AssemblyKeyFile("..\\..\\k.snk")>')?.startsWith('Signaturschlüssel')).toBe(true)
+  expect(einbindungGrund('[assembly: AssemblyKeyName("Behälter")]')?.startsWith('Signaturschlüssel')).toBe(true)
+  expect(einbindungGrund('#include "a.h"\nint main() { return 0; }')).toBe(undefined)
+})
+
+// Gegenprüfung des Sicherheitsscans 04.12.2026: #define/#pragma, Zeilenfortsetzung, "/\" vorne und Nullbytes gingen durch.
+test('fremdeEinbindung: #define, #pragma, Fortsetzung mit \\ und "/\\srv" werden erkannt', () => {
+  for (const z of [
+    '#define KOPF "\\\\srv\\a.h"',
+    '#pragma include_alias("a.h", "\\\\srv\\a.h")',
+    '#include "/\\srv\\a.h"',
+  ]) expect([z, fremdeEinbindung(`int a;\n${z}\n`)?.startsWith('Zeile 2: ')]).toEqual([z, true])
+  expect(fremdeEinbindung('int a;\n#include \\\n"\\\\srv\\a.h"\n')?.startsWith('Zeile 2: ')).toBe(true)
+  expect(fremdeEinbindung('#define N 3\n#pragma once\n')).toBe(undefined)
+})
+
+test('einbindungGrund: Text mit Nullbyte (UTF-16) wird gesperrt', () => {
+  const utf16 = [...'#include "a.h"'].map(c => c + String.fromCharCode(0)).join('')
+  expect(einbindungGrund(utf16)?.startsWith('Nullbytes im Text')).toBe(true)
+})
+
+test('dazu: 200000 Einträge auf einmal ohne Abbruch', () => {
+  const ziel = [1]
+  dazu(ziel, new Array<number>(200000).fill(2))
+  expect(ziel.length).toBe(200001)
+  expect([ziel[0], ziel[200000]]).toEqual([1, 2])
+})
+
+test('Ordner-Scan: mehr als FUNDE_MAX Funde in einer Datei -> gekürzt, vorne ein roter Sammelfund', async () => {
+  const dateien: Record<string, string> = { 'D:\\p\\viel.c': 'void f(char *d, const char *s) { strcpy(d, s); }\n'.repeat(FUNDE_MAX + 100) }
+  const { u } = ordnerUmgebung(() => leer, dateien)
+  const erg = await scannenOrdner(u, ['D:\\p\\viel.c'], { restMs: 60000 })
+  const funde = erg.get('D:\\p\\viel.c')?.funde ?? []
+  expect(funde.length).toBe(FUNDE_MAX + 1)
+  expect([funde[0].code, funde[0].schwer]).toEqual(['ZU-VIELE-FUNDE', true])
+  expect(funde[0].text).toContain(`(${FUNDE_MAX + 100})`)
+})
+
+test('rein: Hangul-Füller U+3164 und Variantenwähler U+E0100 werden zu Leerzeichen', () => {
+  expect(rein(`a${String.fromCodePoint(0x3164)}b${String.fromCodePoint(0xe0100)}c`)).toBe('a b c')
+})
+
+// B3 (F14, F15): Cppcheck und die C/C++-Analyse folgen #include. Ausserhalb freigegebener Ordner mit Einbindung nach aussen laufen
+// sie nicht, die Datei heisst "nicht geprüft"; im freigegebenen Ordner wie bisher.
+function cUmgebung(frei: boolean | undefined) {
+  const r = umgebung({ cppcheck: 'C:\\t\\cppcheck.exe' }, () => leer)
+  r.u.cAnalyse = async () => ({ clangTidy: 'C:\\t\\clang-tidy.exe' })
+  if (frei !== undefined) r.u.vertraut = async () => frei
+  const lief = (wer: string) => r.aufrufe.some(a => a.argv[0].endsWith(wer))
+  return { ...r, lief }
+}
+
+test('B3 Scannen: fremder Ordner mit UNC-#include -> Cppcheck und C/C++-Analyse laufen nicht, offen "nicht geprüft"', async () => {
+  for (const frei of [false, undefined]) {
+    const { u, lief } = cUmgebung(frei)
+    const e = await scannen(u, 'D:\\fremd\\a.c', '#include "\\\\srv\\x\\a.h"\nint main(void) { return 0; }\n')
+    expect([frei, lief('cppcheck.exe'), lief('clang-tidy.exe')]).toEqual([frei, false, false])
+    expect(e.luecken).toContain('Cppcheck nicht geprüft: Einbindung zeigt aus dem Projekt hinaus: «Zeile 1: \\\\srv\\x\\a.h» (Ordner nicht freigegeben)')
+    expect(e.luecken.some(l => l.startsWith('C/C++-Analyse nicht geprüft: Einbindung zeigt'))).toBe(true)
+    expect(e.liefen).not.toContain('Cppcheck')
+  }
+})
+
+test('B3 Scannen: #embed -> nicht geprüft, im fremden und (Bauplan A3, F16) auch im freigegebenen Ordner', async () => {
+  for (const frei of [false, true]) {
+    const { u, lief } = cUmgebung(frei)
+    const e = await scannen(u, 'D:\\fremd\\a.c', 'const char d[] = {\n#embed "a.bin"\n};\n')
+    expect([frei, lief('cppcheck.exe'), lief('clang-tidy.exe')]).toEqual([frei, false, false])
+    expect(e.luecken.some(l => l.startsWith('Cppcheck nicht geprüft: #embed'))).toBe(true)
+  }
+})
+
+// Sicherheitsscan F267 und Bauplan A3 (B5): der Text einer Meldung zu einer eingebundenen fremden Datei und die Rohausgabe bei
+// einem Fehlcode werden nicht gezeigt; die Meldung zur Datei selbst schon.
+test('B5 Cppcheck: Unvollständig-Meldung zu einer fremden Datei nur mit Code, zur eigenen mit Text; Fehlcode ohne Ausgabe', async () => {
+  const c = cppcheckLesen('C:\\fremd\\x.h|3|1|error|syntaxError||GEHEIM aus x.h\nD:\\c\\a.c|2|1|error|syntaxError||eigener Text\n|0|0|error|internalError||Meldung von Cppcheck', 'D:\\c\\a.c')
+  expect(c.unvollstaendig).toEqual(['syntaxError in einer eingebundenen Datei', 'syntaxError: eigener Text', 'internalError: Meldung von Cppcheck'])
+  const { u } = umgebung({ cppcheck: 'C:\\t\\cppcheck.exe' }, argv => (argv[0].endsWith('cppcheck.exe') ? { ...leer, exitCode: 1, stderr: 'GEHEIM aus einer fremden Datei' } : leer))
+  const e = await scannen(u, 'D:\\c\\a.c', 'int main(void) { return 0; }\n')
+  expect(e.luecken).toContain('Cppcheck lief nicht: Code 1')
+  expect(e.luecken.join(' | ').includes('GEHEIM')).toBe(false)
+})
+
+test('B3 Scannen: freigegebener Ordner mit UNC-#include und fremder Ordner ohne Einbindung nach aussen -> beide laufen', async () => {
+  const a = cUmgebung(true)
+  const ea = await scannen(a.u, 'D:\\proj\\a.c', '#include "\\\\srv\\x\\a.h"\nint main(void) { return 0; }\n')
+  expect([a.lief('cppcheck.exe'), a.lief('clang-tidy.exe')]).toEqual([true, true])
+  expect(ea.liefen).toContain('Cppcheck')
+  const b = cUmgebung(false)
+  const eb = await scannen(b.u, 'D:\\fremd\\a.c', '#include <stdio.h>\n#include "sub/a.h"\nint main(void) { return 0; }\n')
+  expect([b.lief('cppcheck.exe'), b.lief('clang-tidy.exe')]).toEqual([true, true])
+  expect(eb.liefen).toContain('Cppcheck')
+})
+
+test('B3 Ordner-Scan: Datei mit fremder Einbindung fehlt in der Cppcheck- und clang-tidy-Liste und heisst "nicht geprüft"', async () => {
+  const dateien: Record<string, string> = {
+    'D:\\p\\gut.c': 'int main(void) { return 0; }\n',
+    'D:\\p\\boese.c': '#include "\\\\srv\\x\\a.h"\nint f(void) { return 1; }\n',
+  }
+  const listen: string[] = []
+  const { u, aufrufe } = ordnerUmgebung((argv, d) => {
+    if (argv[0].endsWith('cppcheck.exe')) {
+      const liste = argv.find(a => a.startsWith('--file-list='))?.slice(12) ?? ''
+      listen.push(d[liste] ?? '')
+      d[argv.find(a => a.startsWith('--output-file='))?.slice(14) ?? ''] = ''
+    }
+    return leer
+  }, dateien, { cppcheck: 'C:\\t\\cppcheck.exe' })
+  u.cAnalyse = async () => ({ clangTidy: 'C:\\t\\clang-tidy.exe' })
+  u.vertraut = async () => false
+  const erg = await scannenOrdner(u, ['D:\\p\\gut.c', 'D:\\p\\boese.c'], { restMs: 60000 })
+  expect(listen).toEqual(['D:\\p\\gut.c'])
+  const tidy = aufrufe.filter(a => a.argv[0].endsWith('clang-tidy.exe')).map(a => a.argv)
+  expect([tidy.length, tidy.some(a => a.includes('D:\\p\\boese.c')), tidy.some(a => a.includes('D:\\p\\gut.c'))]).toEqual([1, false, true])
+  expect(erg.get('D:\\p\\boese.c')?.luecken.some(l => l.startsWith('Cppcheck nicht geprüft: Einbindung zeigt'))).toBe(true)
+  expect(erg.get('D:\\p\\boese.c')?.luecken.some(l => l.startsWith('C/C++-Analyse nicht geprüft: Einbindung zeigt'))).toBe(true)
+  expect(erg.get('D:\\p\\boese.c')?.liefen).not.toContain('Cppcheck')
+  expect(erg.get('D:\\p\\gut.c')?.liefen).toContain('Cppcheck')
+})
+
+// Sicherheitsscan F3 (Bauplan B4): Namen und Typen aus der Datei stehen in den Harmony-Meldungen nur in «» (« » darin werden zu ").
+test('Harmony: Methodenname, Typ und der ref-Vorschlag stehen in «»', () => {
+  const kopf = 'using HarmonyLib;\n[HarmonyPatch(typeof(Spiel), "Tick")]\nclass P {\n'
+  const text = (s: string) => musterBefunde(`${kopf}${s}\n}`).map(f => f.text).join(' | ')
+  const wirkungslos = text('  static void Postfix(int __result) { __result = 5; }')
+  expect(wirkungslos).toContain('«__result» wird in «Postfix» zugewiesen')
+  expect(wirkungslos).toContain('- «ref int __result» schreiben')
+  expect(text('  static List<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> codes) => codes.ToList();')).toContain('Transpiler «Transpiler» liefert «List<CodeInstruction>»')
 })

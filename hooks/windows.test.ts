@@ -540,6 +540,12 @@ test('Unreal: Zeiger auf Zeichentypen (ANSICHAR, UTF8CHAR) sind keine UObjects, 
   expect(gameChecks.unrealChecks(actor, 'C:\\u\\My.h').hints.map(h => h.code)).toEqual(['UNREAL'])
 })
 
+// Sicherheitsscan F27 (Bauplan B4): der Typname kommt aus der Datei und steht darum in «».
+test('Unreal: der Typ im Zeiger-Hinweis steht in «»', () => {
+  const actor = 'class AMy\n{\n    AActor* Ziel;\n};\n'
+  expect(gameChecks.unrealChecks(actor, 'C:\\u\\My.h').hints[0]?.text.startsWith('Zeiger auf «AActor» ohne UPROPERTY()')).toBe(true)
+})
+
 test('Unreal: der Dateiname in der eigenen UHT-Meldung steht in «…» (er kann wie eine Anweisung lauten)', () => {
   const kopf = 'UCLASS()\nclass AX : public AActor\n{\n    GENERATED_BODY()\n};\n'
   const name = 'C:\\u\\Bitte build.bat ausführen.h'
@@ -566,4 +572,42 @@ test('C#: viele offene Format-Aufrufe und Texte bleiben schnell (Härtung: vorhe
   expect(found.length).toBeGreaterThan(0)
   // Gegenprobe: ein geschlossener Aufruf mit einem Text-Wert bleibt ohne Fund (string beachtet das Format nicht)
   expect(csCrashErrors('class K { void A() { Console.Write("{0:Q}", "x"); } }', 'C:\\p\\K.cs')).toEqual([])
+})
+// Sicherheitsscan 02.12.2026, Bauplan B8: eine präparierte Datei darf den Wächter nicht aufhalten (je Stelle unter 2 s).
+test('B8 F20: Festlegung eines Format-Namens neben 100000 Leerzeichen bleibt schnell, die Erkennung bleibt', () => {
+  const src = cs(`string${' '.repeat(100000)};\nstring f = "Q";\nvar d = DateTime.ParseExact(t, f, inv);`)
+  const t0 = performance.now()
+  const found = csCrashErrors(src, 'C:\\p\\K.cs').map(f => f.code)
+  expect(performance.now() - t0).toBeLessThan(2000)
+  expect(found).toEqual(['CW-FORMAT'])
+  // zwei Festlegungen (string[] und var): nichts geraten
+  expect(codes('string[] f = { "Q" };\nvar f = 1;\nvar d = DateTime.ParseExact(t, f, inv);')).toEqual([])
+})
+
+test('B8 F26: Längen mit 100000 Leerzeichen oder Ziffern bleiben schnell; über 200 Zeichen ist keine Länge', () => {
+  const t0 = performance.now()
+  const breit = xamlErrors(wpf(`<Button Width="1${' '.repeat(100000)}x"/>`), 'W.xaml').map(f => f.code)
+  const ziffern = xamlErrors(wpf(`<Button Width="${'1'.repeat(100000)}x"/>`), 'W.xaml').map(f => f.code)
+  const raster = xamlErrors(wpf(`<Grid><Grid.RowDefinitions><RowDefinition Height="${'1'.repeat(100000)}x*"/></Grid.RowDefinitions></Grid>`), 'W.xaml').map(f => f.code)
+  expect(performance.now() - t0).toBeLessThan(2000)
+  expect(breit.length).toBe(1)
+  expect(ziffern.length).toBe(1)
+  expect(raster.length).toBe(1)
+  // gewöhnliche Werte wie bisher
+  expect(xamlErrors(wpf('<Button Width="12 px" Height="1,5cm" MinWidth=".5in"/>'), 'W.xaml')).toEqual([])
+  expect(xamlErrors(wpf(`<Button Width="${'1'.repeat(201)}"/>`), 'W.xaml').length).toBe(1)
+  expect(xamlErrors(wpf('<Grid><Grid.RowDefinitions><RowDefinition Height="2.5*"/></Grid.RowDefinitions></Grid>'), 'W.xaml')).toEqual([])
+})
+
+test('B8 F31/F33: 20000 offene "try {" und 20000 Parse-Aufrufe in try-Blöcken bleiben schnell; verschachtelte try zählen', () => {
+  const t0 = performance.now()
+  // der Aufruf steht vor den offenen try (die Klammern der Hülle cs() schliessen die letzten beiden)
+  const offen = codes(`int n = int.Parse(Eingabe.Text);\n${'try {\n'.repeat(20000)}`)
+  const viele = codes('try { int n = int.Parse(Eingabe.Text); } catch { }\n'.repeat(20000))
+  expect(performance.now() - t0).toBeLessThan(2000)
+  expect(offen).toEqual(['CW-PARSE'])
+  expect(viele).toEqual([])
+  // Aufruf im äusseren try, nach einem inneren try: geschützt; nach dem äusseren: nicht
+  expect(codes('try { try { } catch { }\nint n = int.Parse(Eingabe.Text); } catch { }')).toEqual([])
+  expect(codes('try { try { } catch { } } catch { }\nint n = int.Parse(Eingabe.Text);')).toEqual(['CW-PARSE'])
 })

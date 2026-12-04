@@ -55,6 +55,17 @@ test('OSV: fehlt die Datenbank einer Quelle, ist jede Datei dieser Quelle eine L
   expect(e.luecken.has(CSPROJ)).toBe(false)
 })
 
+// Sicherheitsscan F10 (Bauplan B4): der Dateiname nur in «», im Befehl ein Platzhalter statt des Pfads (ein Name mit " oder & gäbe
+// sonst beim Kopieren einen anderen Befehl).
+test('OSV: Lücke "Datenbank fehlt" nennt die Datei nur in «» und den Befehl mit Platzhalter', () => {
+  setLang('de')
+  const fehler = 'could not load db for PyPI ecosystem: unable to fetch OSV database\n'
+  const text = osvLesen('{"results": []}', fehler, [REQ], new Map()).luecken.get(REQ)?.[0] ?? ''
+  expect(text).toContain('fehlt bei «requirements.txt»')
+  expect(text).toContain('-L "<Paketdatei>"')
+  expect(text.includes('werkzeug')).toBe(false)
+})
+
 test('OSV: eine Datei, die der Scanner nicht lesen kann, ist eine Lücke; keine JSON-Ausgabe ist ein Fehler des Laufs, nie "keine Funde"', () => {
   const pj = 'D:\\p\\web\\package-lock.json'
   const e = osvLesen('{"results": []}', `could not determine extractor suitable to this file: "D:\\\\p\\\\web\\\\package-lock.json"\n`, [pj], new Map())

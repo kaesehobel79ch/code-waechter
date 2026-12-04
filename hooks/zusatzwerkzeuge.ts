@@ -76,11 +76,14 @@ export const PSA_MARKE = 'CW_PSA '
 // Zeile und Spalte aus Extent: ohne ScriptAnalyzer.types.ps1xml sind Line und Column leer (gemessen). Analysiert wird der Text
 // (-ScriptDefinition): -Path deutet [ ] im Dateinamen als Platzhalter, -LiteralPath gibt es nicht (gemessen).
 // Werte kommen über die Umgebung: CW_PSA (Ordner des Moduls), CW_FILE (Datei).
+// -Settings @{}: ohne eigene Einstellung lädt PSScriptAnalyzer eine PSScriptAnalyzerSettings.psd1 aus dem aktuellen Ordner
+// (Sicherheitsscan 02.12.2026, F1; gemessen 04.12.2026: ExcludeRules darin schaltete PSAvoidUsingInvokeExpression ab, mit
+// -Settings @{} kam der Fund). -IncludeSuppressed: SuppressMessage im Skript blendet keinen Fund aus.
 export const PSA_SNIPPET =
   "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$m=$env:CW_PSA;" +
   "Add-Type -LiteralPath (Join-Path $m 'Newtonsoft.Json.dll');" +
   "Import-Module -Name (Join-Path $m 'Microsoft.Windows.PowerShell.ScriptAnalyzer.dll');" +
-  '$r=@(Invoke-ScriptAnalyzer -ScriptDefinition ([IO.File]::ReadAllText($env:CW_FILE)));' +
+  '$r=@(Invoke-ScriptAnalyzer -ScriptDefinition ([IO.File]::ReadAllText($env:CW_FILE)) -Settings @{} -IncludeSuppressed);' +
   `'${PSA_MARKE}'+(ConvertTo-Json -Compress -InputObject @($r|ForEach-Object{@{l=$_.Extent.StartLineNumber;c=$_.Extent.StartColumnNumber;s=[string]$_.Severity;r=[string]$_.RuleName;m=[string]$_.Message}}))`
 
 export function psaAuswerten(stdout: string, file: string): ZErgebnis | undefined {

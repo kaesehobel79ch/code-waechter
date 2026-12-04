@@ -14,7 +14,7 @@
 // specification-document Abschnitt 5), darunter oder ohne Wert ein Hinweis.
 
 import { t } from './i18n'
-import { daten, rein } from './sicherheit'
+import { daten, dazu, rein } from './sicherheit'
 import type { Ergebnis, SFund, Umgebung } from './sicherheit'
 
 export const OSV_DATEI =
@@ -65,15 +65,15 @@ export function osvLesen(stdout: string, stderr: string, dateien: string[], text
   const funde = new Map<string, SFund[]>()
   const luecken = new Map<string, string[]>()
   const luecke = (f: string, text: string) => luecken.set(f, [...(luecken.get(f) ?? []), text])
-  let daten: any
+  let json: any
   try {
-    daten = JSON.parse(stdout)
+    json = JSON.parse(stdout)
   } catch {
     // Keine JSON-Ausgabe: der Scanner lief nicht durch - die Meldung kommt als Lücke, nie als "keine Funde".
     return { funde, luecken, fehler: (stderr.trim().split(/\r?\n/).pop() ?? '').slice(0, 200) || t('keine Ausgabe', 'no output') }
   }
   const nachPfad = new Map(dateien.map(f => [schluessel(f), f]))
-  for (const r of Array.isArray(daten?.results) ? daten.results : []) {
+  for (const r of Array.isArray(json?.results) ? json.results : []) {
     const f = nachPfad.get(schluessel(String(r?.source?.path ?? '')))
     if (!f) continue
     for (const p of Array.isArray(r.packages) ? r.packages : []) {
@@ -99,8 +99,11 @@ export function osvLesen(stdout: string, stderr: string, dateien: string[], text
   // Datenbank fehlt für eine Quelle: jede Datei dieser Quelle ist für bekannte Lücken nicht geprüft.
   for (const m of stderr.matchAll(/could not load db for (\w+) ecosystem/gi)) {
     for (const f of dateien.filter(x => quelleVon(x)?.toLowerCase() === m[1].toLowerCase())) {
-      luecke(f, t(`OSV-Datenbank für ${m[1]} fehlt (einmalig laden: osv-scanner scan source --offline-vulnerabilities --download-offline-databases -L "${f}")`,
-        `OSV database for ${m[1]} missing (load once: osv-scanner scan source --offline-vulnerabilities --download-offline-databases -L "${f}")`))
+      // Sicherheitsscan F10: der Dateiname kommt nur in «» vor, der Befehl hat einen Platzhalter (ein Name mit " oder & würde sonst
+      // zu einem anderen Befehl, wenn ihn jemand kopiert).
+      const datei = daten(f.split(/[\\/]/).pop() ?? f, 120)
+      luecke(f, t(`OSV-Datenbank für ${m[1]} fehlt bei ${datei} (einmalig laden: osv-scanner scan source --offline-vulnerabilities --download-offline-databases -L "<Paketdatei>")`,
+        `OSV database for ${m[1]} missing for ${datei} (load once: osv-scanner scan source --offline-vulnerabilities --download-offline-databases -L "<package file>")`))
     }
   }
   for (const m of stderr.matchAll(/could not determine extractor suitable to this file: "([^"]+)"/gi)) {
@@ -174,9 +177,9 @@ export async function osvPruefen(u: Umgebung, dateien: string[], texte: Map<stri
     return erg
   }
   for (const [f, e] of erg) {
-    e.funde.push(...(l.funde.get(f) ?? []))
+    dazu(e.funde, (l.funde.get(f) ?? []))
     const lu = l.luecken.get(f) ?? []
-    e.luecken.push(...lu)
+    dazu(e.luecken, lu)
     if (lu.length === 0) e.liefen.push('OSV-Scanner')
   }
   return erg

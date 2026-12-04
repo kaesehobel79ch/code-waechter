@@ -33,7 +33,7 @@
 // Beide Programme laufen mit vollem Pfad im Arbeitsordner der Mod, nie im Projektordner, und führen keinen Code des Projekts aus.
 
 import { getLang, t } from './i18n'
-import { GITLEAKS_VORHER, KOPF, daten, rein } from './sicherheit'
+import { GITLEAKS_VORHER, KOPF, daten, dazu, rein } from './sicherheit'
 import type { Ergebnis, SFund, Umgebung } from './sicherheit'
 
 // Was die Mod für die Analyse findet, je mit vollem Pfad; undefined = nicht da. include: die Kopfdatei-Ordner von Visual Studio und
@@ -264,7 +264,11 @@ export async function cAnalyse(u: Umgebung, files: string[], frist: () => Promis
   const kennung = u.kennung.replace(/[^\w-]/g, '_').slice(0, 64) || 'chat'
   // Eine Gruppe: Funde übernehmen, dann je Datei "lief" oder die Lücke.
   const auswerten = (liste: string[], wer: string, l: CLesung, r: { exitCode: number; stdout: string; stderr: string; truncated: boolean }, codeOk: number[]) => {
-    for (const f of liste) erg.get(f)?.funde.push(...(l.jeDatei.get(f)?.funde ?? []))
+    // F4: Stück für Stück anhängen (dazu), nie push(...liste)
+    for (const f of liste) {
+      const ziel = erg.get(f)?.funde
+      if (ziel) dazu(ziel, l.jeDatei.get(f)?.funde ?? [])
+    }
     const irgendeinFehler = [...l.jeDatei.values()].some(a => a.unvollstaendig.length > 0)
     if (l.fehler) return kaputt(liste, wer, daten(l.fehler))
     if (!codeOk.includes(r.exitCode) || (r.exitCode !== 0 && !irgendeinFehler)) return kaputt(liste, wer, t(`Code ${r.exitCode}: `, `code ${r.exitCode}: `) + daten(`${r.stderr}${r.stdout}`))
@@ -280,6 +284,7 @@ export async function cAnalyse(u: Umgebung, files: string[], frist: () => Promis
   // C-Kopfdateien (siehe Kopf, cKopf): ein Fehler der Abfrage zählt wie "kein C-Kopf" (dann wie bisher als C++).
   const cKoepfe = new Set<string>()
   if (w.cKopf) {
+    // Fehler der Abfrage: gilt als "kein C-Kopf", die Datei wird dann wie bisher als C++ geprüft (nichts geht verloren).
     for (const f of files) if (/\.h$/i.test(f) && (await w.cKopf(f).catch(() => false))) cKoepfe.add(f)
   }
   const alsC = (f: string): boolean => C_DATEI.test(f) || cKoepfe.has(f)

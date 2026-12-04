@@ -38,24 +38,41 @@ import { unsichtbareZeichen } from './unsichtbar'
 const CS = /\.cs$/i
 
 // Text- und Regeldateien ohne eigene Prüfung (CLAUDE.md, Merkdateien, Skills, Notizen): dort zählen nur die unsichtbaren Zeichen.
-export const TEXT_DATEI = /\.(?:md|markdown|mdx|txt)$/i
+// Seit dem Sicherheitsscan vom 02.12.2026 (F19) auch Dockerfile, .envrc, .env und .env.*, die Regeldateien anderer KI-Werkzeuge
+// (.cursorrules, .windsurfrules, .clinerules, *.mdc) und die Git-Hooks in .husky\ und .githooks\. Getestet wird der ganze Pfad.
+export const TEXT_DATEI =
+  /\.(?:md|markdown|mdx|mdc|txt|code-workspace)$|(?:^|[\\/])(?:Dockerfile(?:\.[^\\/.]+)?|\.envrc|\.env(?:\.[^\\/]+)?|\.cursorrules|\.windsurfrules|\.clinerules)$|(?:^|[\\/])\.(?:husky|githooks)[\\/](?:[^\\/]+[\\/])*[^\\/]+$/i
+
+// Dateien ohne Endung (F19): eine Text- und Regeldatei nur, wenn sie mit #! beginnt (Skript, z. B. ein Git-Hook).
+export const OHNE_ENDUNG = /(?:^|[\\/])[^\\/.]+$/
+export const skriptKopf = (text: string): boolean => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).startsWith('#!')
+
+// Regeldateien, die einem KI-Agenten sagen, was er tun darf (F22): Agenten, Befehle und Skills von Claude Code und die
+// Regeldateien anderer KI-Werkzeuge, dazu die Arbeitsbereiche von VS Code (.code-workspace, sonst ohne eigene Prüfung). Dort gilt
+// zusätzlich die Prüfung auf abgeschaltete Rückfragen (rechteAbschalter).
+const REGEL_DATEI =
+  /(?:^|[\\/])\.claude[\\/](?:agents|commands|skills)[\\/]|(?:^|[\\/])(?:\.cursorrules|\.windsurfrules|\.clinerules)$|\.(?:mdc|code-workspace)$/i
 
 export function zusatzBefunde(text: string, file: string): SFund[] {
-  const funde = [...unsichtbareZeichen(text, file), ...rechteAbschalter(text, file), ...immerWahr(text, file)]
-  if (CS.test(file)) funde.push(...csZusatzMuster(text, file))
-  if (JS.test(file)) funde.push(...jsZusatzMuster(text, file))
-  if (WRANGLER_DATEI.test(file)) funde.push(...wranglerMuster(text, file))
-  if (MSBUILD_DATEI.test(file)) funde.push(...msbuildBefunde(text, file))
-  if (BAUREGELN_DATEI.test(file)) funde.push(...bauregelnBefunde(text, file))
-  if (SKRIPTE_DATEI.test(file)) funde.push(...skripteBefunde(text, file))
-  if (JS_FEHLER_DATEI.test(file)) funde.push(...jsFehlerBefunde(text, file))
-  if (CMUSTER_DATEI.test(file)) funde.push(...cmusterBefunde(text, file))
-  if (LOGIKFEHLER_DATEI.test(file)) funde.push(...logikfehlerBefunde(text, file))
-  if (LOG_PARALLEL_DATEI.test(file)) funde.push(...logParallelBefunde(text, file))
+  // F4: concat statt push(...liste): push mit sehr vielen Funden bricht mit "Maximum call stack size exceeded" ab.
+  let funde: SFund[] = [...unsichtbareZeichen(text, file), ...rechteAbschalter(text, file), ...immerWahr(text, file)]
+  if (CS.test(file)) funde = funde.concat(csZusatzMuster(text, file))
+  if (JS.test(file)) funde = funde.concat(jsZusatzMuster(text, file))
+  if (WRANGLER_DATEI.test(file)) funde = funde.concat(wranglerMuster(text, file))
+  if (MSBUILD_DATEI.test(file)) funde = funde.concat(msbuildBefunde(text, file))
+  if (BAUREGELN_DATEI.test(file)) funde = funde.concat(bauregelnBefunde(text, file))
+  if (SKRIPTE_DATEI.test(file)) funde = funde.concat(skripteBefunde(text, file))
+  if (JS_FEHLER_DATEI.test(file)) funde = funde.concat(jsFehlerBefunde(text, file))
+  if (CMUSTER_DATEI.test(file)) funde = funde.concat(cmusterBefunde(text, file))
+  if (LOGIKFEHLER_DATEI.test(file)) funde = funde.concat(logikfehlerBefunde(text, file))
+  if (LOG_PARALLEL_DATEI.test(file)) funde = funde.concat(logParallelBefunde(text, file))
   return funde.sort((a, b) => a.line - b.line || a.col - b.col)
 }
 
-// Für Text- und Regeldateien: nur die unsichtbaren Zeichen.
+// Für Text- und Regeldateien: die unsichtbaren Zeichen, in Regeldateien für KI-Agenten auch abgeschaltete Rückfragen. Eine Datei
+// ohne Endung zählt nur mit #! am Anfang (sonst kein Fund).
 export function textBefunde(text: string, file: string): SFund[] {
-  return unsichtbareZeichen(text, file)
+  if (!TEXT_DATEI.test(file) && OHNE_ENDUNG.test(file) && !skriptKopf(text)) return []
+  const funde = unsichtbareZeichen(text, file)
+  return REGEL_DATEI.test(file) ? funde.concat(rechteAbschalter(text, file)).sort((a, b) => a.line - b.line || a.col - b.col) : funde
 }

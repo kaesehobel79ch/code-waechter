@@ -1,8 +1,9 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { test } from './pruefumgebung'
 import { TOOLS } from './werkzeuge'
 import {
-  DOPPEL_DATEI, TSESLINT_KONFIG, UNT_ALLE, istRegexpRegel, tseslintKonfig, VSTHRD_ALLE, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyAuswerten, psaAuswerten, shellcheckArgs,
+  DOPPEL_DATEI, PSA_SNIPPET, TSESLINT_KONFIG, UNT_ALLE, istRegexpRegel, tseslintKonfig, VSTHRD_ALLE, analysatorStufe, jscpdArgs, jscpdAuswerten, mypyAuswerten, psaAuswerten, shellcheckArgs,
   shellcheckAuswerten, tseslintArgs, tseslintAuswerten, unityZeilen, vsthreadingZeilen,
 } from './zusatzwerkzeuge'
 
@@ -915,4 +916,11 @@ test('Welle 2 Rest jscpd: geladen läuft es im Sitzungsordner nach einem Platzha
   expect(ohne).toContain('✔ «d.py»')
   expect(ohne).not.toContain('gleichen den Zeilen')
   expect(laeufe.slice(n).some(x => /jscpd\.exe$/i.test(x.argv[0] ?? ''))).toBe(false)
+})
+
+// Sicherheitsscan 02.12.2026, F1: ohne -Settings lädt PSScriptAnalyzer eine PSScriptAnalyzerSettings.psd1 aus dem aktuellen Ordner
+// (gemessen 04.12.2026: ExcludeRules darin schaltete PSAvoidUsingInvokeExpression ab). -IncludeSuppressed: SuppressMessage im Skript
+// blendet nichts aus.
+test('PSScriptAnalyzer: feste leere Einstellungen und unterdrückte Funde eingeschlossen', () => {
+  expect(PSA_SNIPPET).toContain('Invoke-ScriptAnalyzer -ScriptDefinition ([IO.File]::ReadAllText($env:CW_FILE)) -Settings @{} -IncludeSuppressed')
 })

@@ -101,8 +101,11 @@ function fensterEnde(s: string, ab: number): number {
 const PROSA = /\.(?:md|markdown|mdx|txt)$/i
 
 // Die Dateien, die festlegen, was ein KI-Agent ohne Rückfrage darf (27.11.2026).
+// Seit dem Sicherheitsscan vom 02.12.2026 (F22) auch Agenten, Befehle und Skills von Claude Code (.md in .claude\agents\,
+// .claude\commands\, .claude\skills\: ihr Kopf legt z. B. permissionMode fest). Die Arbeitsbereiche von VS Code (.code-workspace)
+// bekommen keinen Hinweis (Entscheid 04.12.2026); abgeschaltete Rückfragen sind dort weiter rot.
 const RECHTE_DATEI =
-  /(?:^|[\\/])\.claude[\\/]settings(?:\.local)?\.json$|(?:^|[\\/])\.claude\.json$|(?:^|[\\/])\.mcp\.json$|(?:^|[\\/])\.vscode[\\/](?:settings|tasks)\.json$|(?:^|[\\/])\.cursor[\\/]mcp\.json$|(?:^|[\\/])hooks[\\/]hooks\.json$/i
+  /(?:^|[\\/])\.claude[\\/]settings(?:\.local)?\.json$|(?:^|[\\/])\.claude\.json$|(?:^|[\\/])\.mcp\.json$|(?:^|[\\/])\.vscode[\\/](?:settings|tasks)\.json$|(?:^|[\\/])\.cursor[\\/]mcp\.json$|(?:^|[\\/])hooks[\\/]hooks\.json$|(?:^|[\\/])\.claude[\\/](?:agents|commands|skills)[\\/](?:[^\\/]+[\\/])*[^\\/]+\.md$/i
 
 // Kommentarart je Dateiart. Unbekannte Arten: nichts gilt als Kommentar.
 type Art = 'c' | 'py' | 'ps' | 'bat' | 'ini' | 'raute' | 'xml' | 'keine'
@@ -287,7 +290,8 @@ export function rechteAbschalter(text: string, file: string): SFund[] {
       text: t('Diese Datei steuert, was ein KI-Agent ohne Rückfrage darf - jede Änderung prüfen.',
         'This file controls what an AI agent may do without asking - check every change.') })
   }
-  if (PROSA.test(file) || PRUEF_PFAD.test(file)) return funde
+  // Agenten, Befehle und Skills sind keine Prosa: ihr Kopf schaltet (F22).
+  if ((PROSA.test(file) && !RECHTE_DATEI.test(file)) || PRUEF_PFAD.test(file)) return funde
   const frei = kommentarFrei(text, artVon(file))
   // Anfang jeder Zeile, für Zeile und Spalte eines Fundes.
   const anfang = [0]

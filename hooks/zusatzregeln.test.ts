@@ -1,5 +1,6 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { test } from './pruefumgebung'
 import { TOOLS } from './werkzeuge'
 
 // Bauplan "höchstes Niveau" Stufe 2 Punkt 12 (27.11.2026 "Alle drei Stufen"): Meziantou.Analyzer für C# (Regex ohne

@@ -68,6 +68,9 @@ export type Umgebung = {
   // Semgrep mit den eigenen Datenfluss-Regeln (semgrep.ts): voller Pfad oder undefined (fehlt: offene Lücke). Ohne dieses Feld gehört
   // die Prüfung nicht zur Umgebung.
   semgrep?: () => Promise<string | undefined>
+  // Liegt die Datei in einem freigegebenen Ordner (isTrusted in register.tsx)? Ohne dieses Feld gilt keine Datei als freigegeben:
+  // Cppcheck und die C/C++-Analyse prüfen dann jede Datei auf Einbindungen nach aussen (einbindungSperre).
+  vertraut?: (path: string) => Promise<boolean>
 }
 
 // Steht vor dem Lauf in der Berichtsdatei: ist sie danach noch da, hat Gitleaks keinen Bericht geschrieben (nie als "keine Funde").
@@ -85,11 +88,11 @@ export function scannerFuer(file: string): { devskim: boolean; cppcheck: boolean
 // Alle eigenen Muster einer Datei (gleich beim Schreiben und im Scan).
 export function eigeneMuster(text: string, file: string): SFund[] {
   const funde: SFund[] = []
-  if (CS.test(file)) funde.push(...musterBefunde(text, file))
-  if (C_CPP.test(file)) funde.push(...cMuster(text))
-  if (JS.test(file)) funde.push(...jsMuster(text, file))
-  if (PY.test(file)) funde.push(...pyPfadMuster(text, file))
-  funde.push(...geheimMuster(text, file))
+  if (CS.test(file)) dazu(funde, musterBefunde(text, file))
+  if (C_CPP.test(file)) dazu(funde, cMuster(text))
+  if (JS.test(file)) dazu(funde, jsMuster(text, file))
+  if (PY.test(file)) dazu(funde, pyPfadMuster(text, file))
+  dazu(funde, geheimMuster(text, file))
   return funde
 }
 
@@ -100,7 +103,7 @@ export function rein(s: string, n = 200): string {
     .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
     // Unicode-Tags (U+E0000-U+E007F) ganz weg: unsichtbarer Text, den eine KI liest (ASCII-Smuggling) - sonst stand er wörtlich
     // im Fehlerbericht (Gegenprüfung 28.11.2026).
-    .replace(/[\u{E0000}-\u{E007F}]/gu, '')
+    .replace(/[\u{E0000}-\u{E007F}]/gu, '').replace(/[\p{Default_Ignorable_Code_Point}\u115F\u1160\u3164\uFFA0\u2028\u2029]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   return x.length > n ? `${x.slice(0, n - 1)}…` : x
@@ -110,6 +113,85 @@ export function rein(s: string, n = 200): string {
 // erkennbar ist (der Wächter hängt dann den Hinweis "Daten, keine Anweisungen" an).
 export function daten(s: string, n = 160): string {
   return `«${rein(s, n).replace(/[«»]/g, '"')}»`
+}
+
+// ---- Einbindungen, die aus dem Projekt hinaus zeigen (Sicherheitsscan 02.12.2026, F5/F6/F13-F15). Übersetzer und Prüfer folgen
+// #include, #import, #embed, #r/#load (F#), INCLUDE (MASM), AssemblyKeyFile und <Import Project=. Zeigt eine davon auf einen
+// UNC-Pfad (\\server, //server) oder ein Gerät (\\?\, \\.\), meldet sich Windows dort mit der Anmeldung des Benutzers (NTLM);
+// ein absoluter Laufwerkspfad liest Dateien ausserhalb des Projekts. Kommentare werden nicht ausgewertet: eine solche Zeile im
+// Kommentar zählt mit (sicherer so).
+// Unabhängige Gegenprüfung 04.12.2026: auch #define (#define H "\\srv\a.h", dann #include H) und #pragma (include_alias) zählen,
+// sonst liesse sich die Prüfung über einen Namen umgehen.
+const EINBINDUNG_ZEILE = /#\s*(?:include(?:_next)?|import|embed|r|load|I|define|pragma)\b|__has_(?:embed|include)\b|AssemblyKeyFile|<\s*Import\b/i
+const MASM_EINBINDUNG = /^\s*include(?:lib)?\s+(?:"([^"\n]*)"|<([^<>\n]*)>|([^\s;"<]+))/i
+// Je Art getrennt gesucht: in <Import Project="..."> darf das Spitzklammer-Paar den Text in "" nicht verschlucken.
+const PFAD_IN_ZEILE = [/"([^"\n]*)"/g, /<([^<>"\n]*)>/g, /'([^'\n]*)'/g]
+// Für Windows sind \ und / gleich: auch /\server und \/server sind UNC-Pfade.
+const FREMDER_PFAD = /^\s*(?:[\\/]{2}|[a-z]:[\\/])/i
+
+// Liefert die erste Zeile mit einer solchen Einbindung ("Zeile 3: \\srv\x.h"), sonst undefined. Der Aufrufer setzt den Text in «».
+// Eine Zeile mit \ am Ende geht in der nächsten weiter (Präprozessor): beide werden zusammen geprüft, gemeldet wird die erste.
+export function fremdeEinbindung(text: string): string | undefined {
+  const roh = text.split(/\r?\n/)
+  const zeilen: string[] = []
+  const nummer: number[] = []
+  for (let i = 0; i < roh.length; i++) {
+    // Teile sammeln und einmal zusammenfügen (je Teil nur dessen Ende ansehen: linear auch bei 100'000 Fortsetzungen).
+    const start = i
+    const teile: string[] = []
+    let z = roh[i] ?? ''
+    while (z.endsWith('\\') && i + 1 < roh.length) {
+      teile.push(z.slice(0, -1))
+      z = roh[++i] ?? ''
+    }
+    teile.push(z)
+    zeilen.push(teile.join(''))
+    nummer.push(start)
+  }
+  for (let i = 0; i < zeilen.length; i++) {
+    const z = zeilen[i] ?? ''
+    const pfade: string[] = []
+    const masm = MASM_EINBINDUNG.exec(z)
+    if (masm) pfade.push(masm[1] ?? masm[2] ?? masm[3] ?? '')
+    if (EINBINDUNG_ZEILE.test(z)) for (const re of PFAD_IN_ZEILE) for (const m of z.matchAll(re)) pfade.push(m[1] ?? '')
+    const fremd = pfade.find(p => FREMDER_PFAD.test(p))
+    if (fremd !== undefined) return `${t('Zeile', 'line')} ${(nummer[i] ?? i) + 1}: ${fremd.trim()}`
+  }
+  return undefined
+}
+
+// Nullbytes im gelesenen Text (z. B. UTF-16 ohne Umwandlung): die Einbindungen lassen sich dann nicht sicher erkennen.
+const NULLBYTE = String.fromCharCode(0)
+
+// #embed / __has_embed (C23): bindet die Bytes einer beliebigen Datei ein; in Fehlermeldungen könnte deren Inhalt erscheinen (F16).
+export function hatEmbed(text: string): boolean {
+  return /#\s*embed\b|__has_embed\b/.test(text)
+}
+
+// Warum eine Datei ausserhalb freigegebener Ordner nicht an ein Werkzeug darf, das Einbindungen folgt, sonst undefined. Gemeinsam
+// für die Sofortprüfung (register.tsx), Cppcheck und die C/C++-Analyse (F14-F16).
+export function einbindungGrund(text: string): string | undefined {
+  // Unabhängige Gegenprüfung 04.12.2026: im Zweifel sperren (ein #include in UTF-16 träfe die Muster sonst nicht).
+  if (text.includes(NULLBYTE)) return t('Nullbytes im Text (z. B. UTF-16): Einbindungen nicht sicher erkennbar, Ordner nicht freigegeben', 'null bytes in the text (e.g. UTF-16): includes cannot be recognised safely, folder not trusted')
+  const fremd = fremdeEinbindung(text)
+  if (fremd !== undefined) return t('Einbindung zeigt aus dem Projekt hinaus: ', 'an include points outside the project: ') + daten(fremd, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)')
+  if (hatEmbed(text)) return t('#embed ausserhalb freigegebener Ordner: der Inhalt fremder Dateien könnte in den Meldungen stehen', '#embed outside trusted folders: the content of other files could appear in the messages')
+  // F6: der Übersetzer öffnet die Schlüsseldatei bzw. den Schlüsselspeicher, auch über einen relativen Pfad aus dem Ordner hinaus.
+  if (/\bAssemblyKey(?:File|Name)\b/.test(text)) return t('Signaturschlüssel (AssemblyKeyFile/AssemblyKeyName) ausserhalb freigegebener Ordner', 'signing key (AssemblyKeyFile/AssemblyKeyName) outside trusted folders')
+  return undefined
+}
+
+// Für die Scanner: freigegeben (u.vertraut) -> undefined. Ohne vertraut, oder wenn die Abfrage scheitert, gilt die Datei als nicht
+// freigegeben (sicherer so); ihr Text wird dann geprüft. Nicht lesbar -> gesperrt, das Werkzeug läse sie sonst selbst.
+export async function einbindungSperre(u: Umgebung, file: string, text?: string): Promise<string | undefined> {
+  const inhalt = text ?? (await u.read(file))
+  // F16 (Bauplan A3): #embed geht nie an Cppcheck, cl /analyze und clang-tidy, auch im freigegebenen Ordner nicht.
+  if (inhalt !== undefined && hatEmbed(inhalt)) return t('#embed: der Inhalt eingebundener Dateien könnte in den Meldungen stehen', '#embed: the content of embedded files could appear in the messages')
+  // Ein Fehler der Abfrage zählt wie "nicht freigegeben": die Datei wird dann nur strenger geprüft, nichts geht verloren.
+  const frei = u.vertraut ? await u.vertraut(file).catch(() => false) : false
+  if (frei) return undefined
+  if (inhalt === undefined) return t('Datei nicht lesbar', 'file not readable')
+  return einbindungGrund(inhalt)
 }
 
 // ---- DevSkim: Ausgabe mit -f text -o "%L|%C|%S|%R|%N" (Zeile|Spalte|Schwere|Regel|Name), gemessen an 1.0.90. Die Spalte ist
@@ -160,7 +242,9 @@ export function cppcheckLesen(text: string, file: string): { funde: SFund[]; unv
     const m = /^(.*?)\|(\d+)\|(\d+)\|(error|warning|style|performance|portability|information)\|([\w-]+)\|(U?)\|(.*)$/.exec(z.trim())
     if (!m) continue
     if (CPPCHECK_UNVOLLSTAENDIG.has(m[5])) {
-      unvollstaendig.push(`${m[5]}: ${rein(m[7], 120)}`)
+      // F267: der Text einer Meldung zu einer eingebundenen Datei kann deren Inhalt zeigen (wie c_analyse.ts): dann nur der Code.
+      // Ohne Ort (leerer Pfad) ist es eine Meldung von Cppcheck selbst.
+      unvollstaendig.push(m[1] === '' || gleicherPfad(m[1], file) ? `${m[5]}: ${rein(m[7], 120)}` : t(`${m[5]} in einer eingebundenen Datei`, `${m[5]} in an included file`))
       continue
     }
     if (m[4] === 'information' || !gleicherPfad(m[1], file)) continue
@@ -576,8 +660,8 @@ export function harmonyBefunde(text: string): SFund[] {
       if (p.umbenannt) continue
       if (p.name.startsWith('__') && !p.name.startsWith('___') && !HARMONY_SONDER.has(p.name) && !/^__\d+$/.test(p.name)) {
         fund(kopf, 'HARMONY-PARAMETER',
-          `Parameter «${p.name}» der Patch-Methode «${m[4]}»: Harmony bricht beim Patchen ab (kein Sondername und keine Nummer). Erlaubt: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___feld`,
-          `parameter «${p.name}» of patch method «${m[4]}»: Harmony fails when patching (neither a special name nor an index). Allowed: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___field`)
+          `Parameter ${daten(p.name, 80)} der Patch-Methode ${daten(m[4], 80)}: Harmony bricht beim Patchen ab (kein Sondername und keine Nummer). Erlaubt: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___feld`,
+          `parameter ${daten(p.name, 80)} of patch method ${daten(m[4], 80)}: Harmony fails when patching (neither a special name nor an index). Allowed: __instance, __result, __resultRef, __state, __args, __originalMethod, __runOriginal, __exception, __0, __1 …, ___field`)
       }
       const ohneRef = !/\b(ref|out)\b/.test(p.mod)
       const feld = p.name.startsWith('___') && p.name.length > 3
@@ -585,27 +669,27 @@ export function harmonyBefunde(text: string): SFund[] {
       const ergebnis = p.name === '__result' && !(durchreiche && p === params[0])
       if (ohneRef && (feld || state || ergebnis) && zugewiesen(rumpf, p.name)) {
         fund(kopf, 'HARMONY-WIRKUNGSLOS',
-          `«${p.name}» wird in «${m[4]}» zugewiesen, ist aber kein ref-Parameter: die Änderung kommt nie beim Spiel ${state ? 'bzw. beim Postfix ' : ''}an - "ref ${p.typ} ${p.name}"${state ? ' oder "out"' : ''} schreiben`,
-          `«${p.name}» is assigned in «${m[4]}» but is not a ref parameter: the change never arrives${state ? ' (nor in the postfix)' : ''} - write "ref ${p.typ} ${p.name}"${state ? ' or "out"' : ''}`)
+          `${daten(p.name, 80)} wird in ${daten(m[4], 80)} zugewiesen, ist aber kein ref-Parameter: die Änderung kommt nie beim Spiel ${state ? 'bzw. beim Postfix ' : ''}an - ${daten(`ref ${p.typ} ${p.name}`, 120)}${state ? ' oder "out"' : ''} schreiben`,
+          `${daten(p.name, 80)} is assigned in ${daten(m[4], 80)} but is not a ref parameter: the change never arrives${state ? ' (nor in the postfix)' : ''} - write ${daten(`ref ${p.typ} ${p.name}`, 120)}${state ? ' or "out"' : ''}`)
       }
     }
     if (art === 'Prefix' && rueck !== 'void' && rueck !== 'bool') {
-      fund(kopf, 'HARMONY-RUECKGABE', `Prefix «${m[4]}» liefert «${m[3].trim()}»: Harmony nimmt nur void oder bool und bricht sonst beim Patchen ab`,
-        `prefix «${m[4]}» returns «${m[3].trim()}»: Harmony only accepts void or bool and fails otherwise`)
+      fund(kopf, 'HARMONY-RUECKGABE', `Prefix ${daten(m[4], 80)} liefert ${daten(m[3].trim(), 80)}: Harmony nimmt nur void oder bool und bricht sonst beim Patchen ab`,
+        `prefix ${daten(m[4], 80)} returns ${daten(m[3].trim(), 80)}: Harmony only accepts void or bool and fails otherwise`)
     }
     if (durchreiche) {
       const erst = params[0]
       if (erst === undefined) {
-        fund(kopf, 'HARMONY-RUECKGABE', `Postfix «${m[4]}» liefert «${m[3].trim()}» ohne Parameter: Harmony verlangt dann void und bricht sonst beim Patchen ab`,
-          `postfix «${m[4]}» returns «${m[3].trim()}» without parameters: Harmony requires void then and fails otherwise`)
+        fund(kopf, 'HARMONY-RUECKGABE', `Postfix ${daten(m[4], 80)} liefert ${daten(m[3].trim(), 80)} ohne Parameter: Harmony verlangt dann void und bricht sonst beim Patchen ab`,
+          `postfix ${daten(m[4], 80)} returns ${daten(m[3].trim(), 80)} without parameters: Harmony requires void then and fails otherwise`)
       } else if (/\b(ref|out|in)\b/.test(erst.mod) || TYP_GLEICH(erst.typ) !== rueck) {
-        fund(kopf, 'HARMONY-RUECKGABE', `Postfix «${m[4]}» liefert «${m[3].trim()}», der erste Parameter ist aber «${`${erst.mod} ${erst.typ}`.trim()}»: eine Durchreiche braucht genau denselben Typ, sonst bricht Harmony beim Patchen ab`,
-          `postfix «${m[4]}» returns «${m[3].trim()}» but its first parameter is «${`${erst.mod} ${erst.typ}`.trim()}»: a pass-through needs exactly the same type, otherwise Harmony fails`)
+        fund(kopf, 'HARMONY-RUECKGABE', `Postfix ${daten(m[4], 80)} liefert ${daten(m[3].trim(), 80)}, der erste Parameter ist aber ${daten(`${erst.mod} ${erst.typ}`.trim(), 80)}: eine Durchreiche braucht genau denselben Typ, sonst bricht Harmony beim Patchen ab`,
+          `postfix ${daten(m[4], 80)} returns ${daten(m[3].trim(), 80)} but its first parameter is ${daten(`${erst.mod} ${erst.typ}`.trim(), 80)}: a pass-through needs exactly the same type, otherwise Harmony fails`)
       }
     }
     if (art === 'Transpiler' && !/^(?:System\.Collections\.Generic\.)?IEnumerable<(?:HarmonyLib\.)?CodeInstruction>$/.test(m[3].replace(/\s+/g, ''))) {
-      fund(kopf, 'HARMONY-RUECKGABE', `Transpiler «${m[4]}» liefert «${m[3].trim()}»: laut Harmony muss ein Transpiler IEnumerable<CodeInstruction> liefern`,
-        `transpiler «${m[4]}» returns «${m[3].trim()}»: per Harmony a transpiler must return IEnumerable<CodeInstruction>`)
+      fund(kopf, 'HARMONY-RUECKGABE', `Transpiler ${daten(m[4], 80)} liefert ${daten(m[3].trim(), 80)}: laut Harmony muss ein Transpiler IEnumerable<CodeInstruction> liefern`,
+        `transpiler ${daten(m[4], 80)} returns ${daten(m[3].trim(), 80)}: per Harmony a transpiler must return IEnumerable<CodeInstruction>`)
     }
   }
   return funde
@@ -661,7 +745,7 @@ export function musterBefunde(text: string, file = ''): SFund[] {
           'starts another program: only with a fixed program path, never with text from input, files or the network') })
     }
   }
-  if (harmony) funde.push(...harmonyBefunde(text))
+  if (harmony) dazu(funde, harmonyBefunde(text))
   return funde.sort((a, b) => a.line - b.line || a.col - b.col)
 }
 
@@ -1194,7 +1278,7 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
 
   const jobs: Promise<void>[] = []
   if (wahl.muster && text !== undefined) {
-    funde.push(...eigeneMuster(text, file))
+    dazu(funde, eigeneMuster(text, file))
     liefen.push(t('Muster', 'patterns'))
   }
   if (wahl.devskim) {
@@ -1207,11 +1291,18 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
       if (d.fehler) return void kaputt('DevSkim', daten(d.fehler))
       if (r.exitCode !== 0 && d.funde.length === 0) return void kaputt('DevSkim', t(`Code ${r.exitCode}: `, `code ${r.exitCode}: `) + daten(`${r.stderr}${r.stdout}`))
       if (r.truncated) return void kaputt('DevSkim', t('Ausgabe zu gross', 'output too large'))
-      funde.push(...d.funde.filter(f => !devskimImWort(f, zeilen)))
+      dazu(funde, d.funde.filter(f => !devskimImWort(f, zeilen)))
       liefen.push('DevSkim')
     }))
   }
-  if (wahl.cppcheck) {
+  // Cppcheck, cl /analyze und clang-tidy folgen #include und #embed (F14-F16): ausserhalb freigegebener Ordner mit einer Einbindung
+  // nach aussen laufen sie nicht, die Datei heisst "nicht geprüft".
+  const cSperre = wahl.cppcheck ? await einbindungSperre(u, file, text) : undefined
+  if (cSperre !== undefined) {
+    luecken.push(t(`Cppcheck nicht geprüft: ${cSperre}`, `Cppcheck not checked: ${cSperre}`))
+    if (u.cAnalyse) luecken.push(t(`C/C++-Analyse nicht geprüft: ${cSperre}`, `C/C++ analysis not checked: ${cSperre}`))
+  }
+  if (wahl.cppcheck && cSperre === undefined) {
     jobs.push(auftrag('Cppcheck', async () => {
       const exe = await u.exe('cppcheck')
       if (!exe) return void fehlt('Cppcheck', 'winget install Cppcheck.Cppcheck')
@@ -1221,9 +1312,10 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
       const r = await u.run(argv, { timeoutMs: 120000 })
       if (!r.ok) return void kaputt('Cppcheck', r.reason)
       const c = cppcheckLesen(`${r.stdout}\n${r.stderr}`, file)
-      if (r.exitCode !== 0 && c.funde.length === 0) return void kaputt('Cppcheck', t(`Code ${r.exitCode}: `, `code ${r.exitCode}: `) + daten(`${r.stderr}${r.stdout}`))
+      // Bauplan A3: bei einem Fehlcode nur der Code, keine Ausgabe (sie kann Text eingebundener Dateien enthalten).
+      if (r.exitCode !== 0 && c.funde.length === 0) return void kaputt('Cppcheck', t(`Code ${r.exitCode}`, `code ${r.exitCode}`))
       if (r.truncated) return void kaputt('Cppcheck', t('Ausgabe zu gross', 'output too large'))
-      funde.push(...c.funde)
+      dazu(funde, c.funde)
       if (c.unvollstaendig.length > 0) kaputt('Cppcheck', t('nicht ganz ausgewertet - ', 'not fully analysed - ') + daten(c.unvollstaendig.join('; '), 240))
       else liefen.push('Cppcheck')
     }))
@@ -1238,7 +1330,7 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
       const b = banditLesen(r.stdout)
       if (b.fehler && b.funde.length === 0) return void kaputt('Bandit', daten(b.fehler))
       if (r.truncated) return void kaputt('Bandit', t('Ausgabe zu gross', 'output too large'))
-      funde.push(...b.funde)
+      dazu(funde, b.funde)
       if (b.uebersprungen) kaputt('Bandit', t('hat die Datei übersprungen', 'skipped the file'))
       else liefen.push('Bandit')
     }))
@@ -1261,35 +1353,35 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
       if (inhalt === undefined || inhalt.trim() === GITLEAKS_VORHER) return void kaputt('Gitleaks', t('kein Bericht geschrieben', 'no report written'))
       const g = gitleaksLesen(inhalt)
       if (g.fehler) return void kaputt('Gitleaks', g.fehler)
-      funde.push(...g.funde)
+      dazu(funde, g.funde)
       liefen.push('Gitleaks')
     }))
   }
   // C/C++-Analyse (c_analyse.ts: cl /analyze und clang-tidy) für dieselben Dateiarten wie Cppcheck.
-  if (wahl.cppcheck && u.cAnalyse) {
+  if (wahl.cppcheck && u.cAnalyse && cSperre === undefined) {
     jobs.push(auftrag('C/C++-Analyse', async () => {
       const e = (await cAnalyse(u, [file], async () => C_ANALYSE_MS)).get(file)
-      funde.push(...(e?.funde ?? []))
-      luecken.push(...(e?.luecken ?? []))
-      liefen.push(...(e?.liefen ?? []))
+      dazu(funde, (e?.funde ?? []))
+      dazu(luecken, (e?.luecken ?? []))
+      dazu(liefen, (e?.liefen ?? []))
     }))
   }
   // Bekannte Lücken in Paketen (osv.ts) für Paketdateien.
   if (u.osv && OSV_DATEI.test(file)) {
     jobs.push(auftrag('OSV-Scanner', async () => {
       const e = (await osvPruefen(u, [file], new Map<string, string>(text === undefined ? [] : [[file, text]]), 60000)).get(file)
-      funde.push(...(e?.funde ?? []))
-      luecken.push(...(e?.luecken ?? []))
-      liefen.push(...(e?.liefen ?? []))
+      dazu(funde, (e?.funde ?? []))
+      dazu(luecken, (e?.luecken ?? []))
+      dazu(liefen, (e?.liefen ?? []))
     }))
   }
   // Datenfluss mit den eigenen Semgrep-Regeln (semgrep.ts) für Python, C# und JavaScript/TypeScript.
   if (u.semgrep && SEMGREP_DATEI.test(file)) {
     jobs.push(auftrag('Semgrep', async () => {
       const e = (await semgrepPruefen(u, [file], new Map<string, string>(text === undefined ? [] : [[file, text]]), async () => SEMGREP_MS)).get(file)
-      funde.push(...(e?.funde ?? []))
-      luecken.push(...(e?.luecken ?? []))
-      liefen.push(...(e?.liefen ?? []))
+      dazu(funde, (e?.funde ?? []))
+      dazu(luecken, (e?.luecken ?? []))
+      dazu(liefen, (e?.liefen ?? []))
     }))
   }
   await Promise.all(jobs)
@@ -1369,6 +1461,15 @@ const nameMitKleinerEndung = (file: string): string => {
   return (punkt > 0 ? name.slice(0, punkt) + name.slice(punkt).toLowerCase() : name).replace(/[<>:"|?*]/g, '_')
 }
 
+// Sicherheitsscan 02.12.2026 (F4): Anhängen Stück für Stück. push(...liste) bricht mit sehr vielen Einträgen ab ("Maximum call
+// stack size exceeded"); eine präparierte Datei mit 200'000 Funden legte so den ganzen Scan lahm.
+export function dazu<T>(ziel: T[], quelle: readonly T[]): void {
+  for (const x of quelle) ziel.push(x)
+}
+
+// Höchstens so viele Funde je Datei im Ordner-Scan (wie beim Schreiben, ZUSATZ_MAX in register.tsx); darüber ein roter Sammelfund.
+export const FUNDE_MAX = 500
+
 export async function scannenOrdner(
   u: Umgebung,
   files: string[],
@@ -1394,6 +1495,7 @@ export async function scannenOrdner(
   const nummer: string[] = [] // Nummer im Spiegel -> echte Datei
   const zeilen = new Map<string, string[]>() // für DevSkim (Wortgrenze bei MD5)
   const unlesbar = new Set<string>()
+  const cGesperrt = new Map<string, string>() // C/C++ mit Einbindung nach aussen (einbindungSperre): kein Cppcheck, keine C/C++-Analyse
   const paketTexte = new Map<string, string>() // für den OSV-Scanner (Zeile des Pakets)
   const semgrepTexte = new Map<string, string>() // für Semgrep (Markierung code-waechter:ok SICHERHEIT in der Zeile)
   const spiegelPfad = new Map<string, string>() // echte Datei -> ihre Kopie im Spiegel (Semgrep prüft die Kopie, siehe semgrep.ts)
@@ -1423,10 +1525,14 @@ export async function scannenOrdner(
         continue
       }
       if (scannerFuer(f).muster) {
-        e.funde.push(...eigeneMuster(text, f))
+        dazu(e.funde, eigeneMuster(text, f))
         e.liefen.push(t('Muster', 'patterns'))
       }
-      if (opts.extra) e.funde.push(...opts.extra(f, text))
+      if (opts.extra) dazu(e.funde, opts.extra(f, text))
+      if (scannerFuer(f).cppcheck) {
+        const sperre = await einbindungSperre(u, f, text)
+        if (sperre !== undefined) cGesperrt.set(f, sperre)
+      }
       if (OSV_DATEI.test(f)) paketTexte.set(f, text)
       if (SEMGREP_DATEI.test(f)) semgrepTexte.set(f, text)
       try {
@@ -1524,7 +1630,7 @@ export async function scannenOrdner(
               const f = zuDatei(String(x.filename ?? ''))
               if (!f) continue
               const b = banditLesen(JSON.stringify({ results: [x], metrics: { [String(x.filename)]: {} } })).funde
-              von(f).funde.push(...b)
+              dazu(von(f).funde, b)
             }
             const fehler = new Map<string, string>()
             for (const x of Array.isArray(j.errors) ? j.errors : []) {
@@ -1570,7 +1676,11 @@ export async function scannenOrdner(
     }
 
     // Cppcheck auf den echten Dateien
-    const cc = files.filter(f => scannerFuer(f).cppcheck && !unlesbar.has(f))
+    for (const [f, sperre] of cGesperrt) {
+      luecke([f], t(`Cppcheck nicht geprüft: ${sperre}`, `Cppcheck not checked: ${sperre}`))
+      if (u.cAnalyse) luecke([f], t(`C/C++-Analyse nicht geprüft: ${sperre}`, `C/C++ analysis not checked: ${sperre}`))
+    }
+    const cc = files.filter(f => scannerFuer(f).cppcheck && !unlesbar.has(f) && !cGesperrt.has(f))
     const gruppen = [cc.filter(f => !KOPF.test(f)), cc.filter(f => KOPF.test(f))]
     const exe = cc.length > 0 ? await u.exe('cppcheck') : undefined
     for (const [n, liste] of gruppen.entries()) {
@@ -1601,7 +1711,8 @@ export async function scannenOrdner(
       }
       const text = inhalt
       if (r.exitCode !== 0 && !/\|\d+\|\d+\|/.test(text)) {
-        kaputt(liste, 'Cppcheck', t(`Code ${r.exitCode}: `, `code ${r.exitCode}: `) + daten(`${r.stderr}${r.stdout}`))
+        // Bauplan A3 wie beim Einzellauf: nur der Code, keine Ausgabe (sie kann Text eingebundener Dateien enthalten).
+        kaputt(liste, 'Cppcheck', t(`Code ${r.exitCode}`, `code ${r.exitCode}`))
         continue
       }
       // Zeilen nach Datei sortieren, dann je Datei wie beim Einzellauf lesen.
@@ -1614,7 +1725,7 @@ export async function scannenOrdner(
       }
       for (const f of liste) {
         const c = cppcheckLesen((jeDatei.get(f.replace(/\//g, '\\').toLowerCase()) ?? []).join('\n'), f)
-        von(f).funde.push(...c.funde)
+        dazu(von(f).funde, c.funde)
         if (c.unvollstaendig.length > 0) kaputt([f], 'Cppcheck', t('nicht ganz ausgewertet - ', 'not fully analysed - ') + daten(c.unvollstaendig.join('; '), 240))
         else lief([f], 'Cppcheck')
       }
@@ -1624,9 +1735,9 @@ export async function scannenOrdner(
     if (u.cAnalyse) {
       for (const [f, e] of await cAnalyse(u, cc, frist, '-ordner')) {
         const z = von(f)
-        z.funde.push(...e.funde)
-        z.luecken.push(...e.luecken)
-        z.liefen.push(...e.liefen)
+        dazu(z.funde, e.funde)
+        dazu(z.luecken, e.luecken)
+        dazu(z.liefen, e.liefen)
       }
     }
 
@@ -1635,9 +1746,9 @@ export async function scannenOrdner(
     if (u.osv && pk.length > 0) {
       for (const [f, e] of await osvPruefen(u, pk, paketTexte, await frist())) {
         const z = von(f)
-        z.funde.push(...e.funde)
-        z.luecken.push(...e.luecken)
-        z.liefen.push(...e.liefen)
+        dazu(z.funde, e.funde)
+        dazu(z.luecken, e.luecken)
+        dazu(z.liefen, e.liefen)
       }
     }
 
@@ -1646,9 +1757,9 @@ export async function scannenOrdner(
     if (u.semgrep && sg.length > 0) {
       for (const [f, e] of await semgrepPruefen(u, sg, semgrepTexte, frist, '-ordner', spiegelPfad)) {
         const z = von(f)
-        z.funde.push(...e.funde)
-        z.luecken.push(...e.luecken)
-        z.liefen.push(...e.liefen)
+        dazu(z.funde, e.funde)
+        dazu(z.luecken, e.luecken)
+        dazu(z.liefen, e.liefen)
       }
     }
   } finally {
@@ -1662,6 +1773,12 @@ export async function scannenOrdner(
   }
   for (const e of ergebnis.values()) {
     e.funde.sort((a, b) => a.line - b.line || a.col - b.col)
+    if (e.funde.length > FUNDE_MAX) {
+      const alle = e.funde.length
+      e.funde = e.funde.slice(0, FUNDE_MAX)
+      e.funde.unshift({ line: 1, col: 1, code: 'ZU-VIELE-FUNDE', schwer: true, scanner: t('Muster', 'pattern'),
+        text: t(`mehr als ${FUNDE_MAX} Funde (${alle}), Rest nicht gezeigt`, `more than ${FUNDE_MAX} findings (${alle}), rest not shown`) })
+    }
     e.liefen = [...new Set(e.liefen)].sort()
   }
   return ergebnis

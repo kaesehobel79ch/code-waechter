@@ -308,8 +308,9 @@ function exactFormats(kept: string, bare: string, arg: { start: number; end: num
   const own = `(?:(?<![.\\w])|(?<=\\bthis\\s*\\.\\s*))`
   const ones = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*@?"([^"\\\\\\n]*)"\\s*;`, 'g'))]
   const lists = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*(?:new\\s*(?:string)?\\s*\\[\\s*\\]\\s*)?[{[]`, 'g'))]
-  // Ebenso, wenn der Name mehrmals festgelegt wird (Feld oder Variable hier, Parameter dort).
-  const decls = [...kept.matchAll(new RegExp(`(?:\\b(?:string|String)\\s*(?:\\[\\s*\\])?\\??|\\bvar)\\s+${name}\\b`, 'g'))]
+  // Ebenso, wenn der Name mehrmals festgelegt wird (Feld oder Variable hier, Parameter dort). Sicherheitsscan 02.12.2026 (F20): ohne
+  // zwei Leerraum-Wiederholungen hintereinander, die sich dieselben Zeichen teilen (sonst Rückverfolgung über 100'000 Leerzeichen).
+  const decls = [...kept.matchAll(new RegExp(`\\b(?:string|String)(?:\\s*\\[\\s*\\])?\\??\\s+${name}\\b|\\bvar\\s+${name}\\b`, 'g'))]
   if (ones.length + lists.length !== 1 || decls.length > 1) return []
   const one = ones[0]
   if (one) return [{ fmt: one[1], at: (one.index ?? 0) + one[0].indexOf('"') }]
@@ -323,21 +324,42 @@ function exactFormats(kept: string, bare: string, arg: { start: number; end: num
   return []
 }
 
-// Bereiche aller try { … }-Blöcke.
+// Bereiche aller try { … }-Blöcke, zusammengefasst zu getrennten, geordneten Bereichen (ein innerer try liegt im äusseren).
+// Sicherheitsscan 02.12.2026 (F31): ein Durchgang mit Klammer-Stapel; vorher lief für jedes "try {" eine Suche bis zum Dateiende
+// (20'000 offene "try {" = 20'000 Durchläufe).
 function tryBlocks(bare: string): { start: number; end: number }[] {
-  const out: { start: number; end: number }[] = []
-  for (const m of bare.matchAll(/\btry\s*\{/g)) {
-    const open = (m.index ?? 0) + m[0].length - 1
-    let depth = 0
-    for (let i = open; i < bare.length; i++) {
-      if (bare[i] === '{') depth++
-      else if (bare[i] === '}' && --depth === 0) {
-        out.push({ start: open, end: i })
-        break
-      }
+  const tryOpen = new Set<number>()
+  for (const m of bare.matchAll(/\btry\s*\{/g)) tryOpen.add((m.index ?? 0) + m[0].length - 1)
+  const blocks: { start: number; end: number }[] = []
+  const stack: number[] = []
+  for (let i = 0; i < bare.length; i++) {
+    if (bare[i] === '{') stack.push(i)
+    else if (bare[i] === '}') {
+      const open = stack.pop()
+      if (open !== undefined && tryOpen.has(open)) blocks.push({ start: open, end: i })
     }
   }
+  blocks.sort((a, b) => a.start - b.start)
+  const out: { start: number; end: number }[] = []
+  for (const b of blocks) {
+    const last = out[out.length - 1]
+    if (last && b.start < last.end) last.end = Math.max(last.end, b.end)
+    else out.push({ ...b })
+  }
   return out
+}
+
+// Liegt die Stelle innerhalb eines der Bereiche (F33: Suche durch Halbieren statt jeden Bereich anzusehen)?
+function inBlock(blocks: { start: number; end: number }[], at: number): boolean {
+  let lo = 0
+  let hi = blocks.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (at <= blocks[mid].start) hi = mid - 1
+    else if (at >= blocks[mid].end) lo = mid + 1
+    else return true
+  }
+  return false
 }
 
 const PARSE_CALL =
@@ -414,7 +436,7 @@ export function csCrashErrors(text: string, file: string): WinFinding[] {
   const tries = tryBlocks(bare)
   for (const m of kept.matchAll(PARSE_CALL)) {
     const at = m.index ?? 0
-    if (inLiteral(at) || tries.some(b => at > b.start && at < b.end)) continue
+    if (inLiteral(at) || inBlock(tries, at)) continue
     const first = callArgs(bare, at + m[0].length - 1, close)[0]
     if (!first || !/\.\s*Text\b/.test(kept.slice(first.start, first.end))) continue
     const call = m[0].replace(/\s+/g, '').replace(/\($/, '')
@@ -620,12 +642,18 @@ function checkFor(owner: string, prop: string): Check | undefined {
   return PROPS[prop]
 }
 
-const NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+// Sicherheitsscan 02.12.2026 (F26): ohne zwei Ziffern-Wiederholungen, die sich dieselben Ziffern teilen.
+const NUM = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+const EINHEIT = ['px', 'in', 'cm', 'pt']
 
 // Länge mit Einheit (px, in, cm, pt); Kommas gelten bei Längen als Tausender-Trenner (gemessen: "1,5" und "12," laufen).
+// F26: die Einheit wird über das Ende abgeschnitten statt mit einem Muster aus ".*?" und "\s*"; über 200 Zeichen ist keine Länge.
 function length(v: string, commas: boolean): number | undefined {
-  const m = /^(.*?)\s*(px|in|cm|pt)?$/i.exec(v.trim())
-  const n = commas ? (m?.[1] ?? '').replace(/,/g, '') : (m?.[1] ?? '')
+  if (v.length > 200) return undefined
+  let s = v.trim()
+  const einheit = EINHEIT.find(e => s.toLowerCase().endsWith(e))
+  if (einheit) s = s.slice(0, s.length - einheit.length).trimEnd()
+  const n = commas ? s.replace(/,/g, '') : s
   return NUM.test(n) ? Number(n) : undefined
 }
 
@@ -674,7 +702,8 @@ function valid(check: Check, raw: string): boolean {
     case 'int':
       return /^[+-]?\d+$/.test(v) && Math.abs(Number(v)) <= 2147483647
     case 'gridlen': {
-      if (lower === 'auto' || /^(?:(?:\d+\.?\d*|\.\d+)\s*)?\*$/.test(v)) return true
+      // F26: Zahl ohne überlappende Ziffern-Wiederholung wie NUM
+      if (lower === 'auto' || /^(?:(?:\d+(?:\.\d*)?|\.\d+)\s*)?\*$/.test(v)) return true
       const n = length(v, false)
       return n !== undefined && n >= 0
     }
