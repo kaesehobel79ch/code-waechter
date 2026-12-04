@@ -24,9 +24,18 @@ function q(s: string): string {
 }
 
 // Eine absichtlich so geschriebene Stelle: Kommentar in derselben Zeile, z. B. "// code-waechter:ok CW-PARSE".
+// Sicherheitsscan 04.12.2026 (F28): die Marken einer Zeile werden einmal gelesen und gemerkt; vorher las jeder Fund die ganze Zeile
+// neu (eine lange Zeile mit vielen Funden = quadratisch).
+const markenJeZeile = new WeakMap<string[], Map<number, Set<string>>>()
 function allowed(lines: string[], line: number, code: string): boolean {
-  for (const m of (lines[line - 1] ?? '').matchAll(/code-waechter:ok\s+(CW-[A-Z-]+)/g)) if (m[1] === code) return true
-  return false
+  let jeZeile = markenJeZeile.get(lines)
+  if (!jeZeile) markenJeZeile.set(lines, (jeZeile = new Map()))
+  let marken = jeZeile.get(line)
+  if (!marken) {
+    marken = new Set([...(lines[line - 1] ?? '').matchAll(/code-waechter:ok\s+(CW-[A-Z-]+)/g)].map(m => m[1]))
+    jeZeile.set(line, marken)
+  }
+  return marken.has(code)
 }
 
 // ====================================================================================== C#: Formate
@@ -270,32 +279,68 @@ function holeFormat(src: string, start: number, end: number): { expr: string; fm
 
 // Die Argumente eines Aufrufs ab der öffnenden Klammer, als Bereiche; Struktur aus bare (Texte geleert), Inhalt aus kept.
 // close: die schliessenden Klammern aus closersFor. Wird der Aufruf nie geschlossen (unfertiger Code), gibt es keine Argumente.
+// Sicherheitsscan 04.12.2026 (F32): Kommas und Ende jeder Klammer in EINEM Durchgang je Datei; vorher lief jeder Aufruf bis zu
+// seiner schliessenden Klammer, verschachtelte Aufrufe f(f(f(…))) wurden so quadratisch.
+type KlammerInfo = { kommas: number[]; ende?: number }
+let klammerCache: { bare: string; info: Map<number, KlammerInfo> } | undefined
+function klammern(bare: string): Map<number, KlammerInfo> {
+  if (klammerCache?.bare === bare) return klammerCache.info
+  const info = new Map<number, KlammerInfo>()
+  const stapel: number[] = []
+  for (let i = 0; i < bare.length; i++) {
+    const x = bare[i]
+    if (x === '(' || x === '[' || x === '{') {
+      stapel.push(i)
+      info.set(i, { kommas: [] })
+    } else if (x === ')' || x === ']' || x === '}') {
+      const auf = stapel.pop()
+      if (auf !== undefined) (info.get(auf) as KlammerInfo).ende = i
+    } else if (x === ',' && stapel.length > 0) (info.get(stapel[stapel.length - 1]) as KlammerInfo).kommas.push(i)
+  }
+  klammerCache = { bare, info }
+  return info
+}
+
 function callArgs(bare: string, open: number, close: Map<number, number>): { start: number; end: number }[] {
   const args: { start: number; end: number }[] = []
   const last = close.get(open)
-  if (last === undefined) return args
-  let depth = 0
+  const k = klammern(bare).get(open)
+  if (last === undefined || k === undefined) return args
+  // Wie bisher: nur bis zur schliessenden Klammer aus closersFor; endet die eigene Klammer nicht davor, gibt es nur die Kommas.
+  const ende = k.ende !== undefined && k.ende <= last ? k.ende : undefined
   let from = open + 1
-  for (let i = open; i <= last; i++) {
-    const x = bare[i]
-    if (x === '(' || x === '[' || x === '{') depth++
-    else if (x === ')' || x === ']' || x === '}') {
-      depth--
-      if (depth === 0) {
-        if (bare.slice(from, i).trim() !== '' || args.length > 0) args.push({ start: from, end: i })
-        return args
-      }
-    } else if (x === ',' && depth === 1) {
-      args.push({ start: from, end: i })
-      from = i + 1
-    }
+  for (const c of k.kommas) {
+    if (c > (ende ?? last)) break
+    args.push({ start: from, end: c })
+    from = c + 1
   }
+  if (ende !== undefined && (bare.slice(from, ende).trim() !== '' || args.length > 0)) args.push({ start: from, end: ende })
   return args
 }
 
 // Die Formate eines ParseExact-Arguments: ein Text ("H"), eine Liste im Aufruf (new[] { … }, [ … ]) oder eine Variable,
 // deren Festlegung in derselben Datei steht (string[] Formen = { … }; string f = "…";). Gemessen: auch ein einziges ungültiges
 // Format in einer Liste stürzt ab, sobald die Eingabe zu keinem früheren Format passt ("14:30" läuft, "14" stürzt ab).
+// Die Festlegungen eines Namens in der Datei. Sicherheitsscan 04.12.2026 (F32): je Datei und Name nur einmal gesucht (gemerkt);
+// vorher durchsuchte jeder ParseExact-Aufruf die ganze Datei dreimal (viele Aufrufe = quadratisch).
+type Festlegungen = { ones: RegExpExecArray[]; lists: RegExpExecArray[]; decls: RegExpExecArray[] }
+let festCache: { kept: string; je: Map<string, Festlegungen> } | undefined
+function festlegungen(kept: string, name: string): Festlegungen {
+  if (festCache?.kept !== kept) festCache = { kept, je: new Map() }
+  const alt = festCache.je.get(name)
+  if (alt) return alt
+  const own = `(?:(?<![.\\w])|(?<=\\bthis\\s*\\.\\s*))`
+  const ones = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*@?"([^"\\\\\\n]*)"\\s*;`, 'g'))]
+  // F30 (Scan 04.12.2026): "new\s*(?:string)?\s*\[" hatte zwei Leerraum-Wiederholungen hintereinander; jetzt nur eine.
+  const lists = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*(?:new\\s*(?:string\\s*)?\\[\\s*\\]\\s*)?[{[]`, 'g'))]
+  // Ebenso, wenn der Name mehrmals festgelegt wird (Feld oder Variable hier, Parameter dort). Sicherheitsscan 02.12.2026 (F20): ohne
+  // zwei Leerraum-Wiederholungen hintereinander, die sich dieselben Zeichen teilen (sonst Rückverfolgung über 100'000 Leerzeichen).
+  const decls = [...kept.matchAll(new RegExp(`\\b(?:string|String)(?:\\s*\\[\\s*\\])?\\??\\s+${name}\\b|\\bvar\\s+${name}\\b`, 'g'))]
+  const neu = { ones, lists, decls }
+  festCache.je.set(name, neu)
+  return neu
+}
+
 function exactFormats(kept: string, bare: string, arg: { start: number; end: number }): { fmt: string; at: number }[] {
   const literalsIn = (from: number, to: number): { fmt: string; at: number }[] =>
     [...kept.slice(from, to).matchAll(/@?"([^"\\\n]*)"/g)].map(m => ({ fmt: m[1], at: from + (m.index ?? 0) }))
@@ -305,12 +350,7 @@ function exactFormats(kept: string, bare: string, arg: { start: number; end: num
   if (!name) return []
   // Nur eine einzige Zuweisung des Namens in der Datei ist eindeutig; bei mehreren (andere Methode, spätere Änderung) wird nichts
   // gemeldet, statt die erste zu raten. obj.f = … zählt nicht (kein Punkt davor), this.f = … schon (dasselbe Feld).
-  const own = `(?:(?<![.\\w])|(?<=\\bthis\\s*\\.\\s*))`
-  const ones = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*@?"([^"\\\\\\n]*)"\\s*;`, 'g'))]
-  const lists = [...kept.matchAll(new RegExp(`${own}${name}\\s*=\\s*(?:new\\s*(?:string)?\\s*\\[\\s*\\]\\s*)?[{[]`, 'g'))]
-  // Ebenso, wenn der Name mehrmals festgelegt wird (Feld oder Variable hier, Parameter dort). Sicherheitsscan 02.12.2026 (F20): ohne
-  // zwei Leerraum-Wiederholungen hintereinander, die sich dieselben Zeichen teilen (sonst Rückverfolgung über 100'000 Leerzeichen).
-  const decls = [...kept.matchAll(new RegExp(`\\b(?:string|String)(?:\\s*\\[\\s*\\])?\\??\\s+${name}\\b|\\bvar\\s+${name}\\b`, 'g'))]
+  const { ones, lists, decls } = festlegungen(kept, name)
   if (ones.length + lists.length !== 1 || decls.length > 1) return []
   const one = ones[0]
   if (one) return [{ fmt: one[1], at: (one.index ?? 0) + one[0].indexOf('"') }]

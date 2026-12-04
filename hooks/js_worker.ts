@@ -41,7 +41,7 @@
 // die sich ohne Umbau von sicherheit.ts nicht teilen lassen.
 
 import { t } from './i18n'
-import { JS, OK_SICHER, PLATZHALTER, PRUEF_PFAD, ausdruckAb, cArgumente, jsBereinigt, teileOben, zeileVon } from './sicherheit'
+import { JS, OK_SICHER, PLATZHALTER, PRUEF_PFAD, ausdruckAb, ausdruckEnde, cArgumente, jsBereinigt, teileOben, zeileVon } from './sicherheit'
 import type { SFund } from './sicherheit'
 
 type Art = 'voll' | 'eigen'
@@ -134,23 +134,8 @@ export function jsZusatzMuster(text: string, file: string): SFund[] {
   }
   // Ende eines Ausdrucks ohne Semikolon: Zeilenende auf Tiefe 0, ausser die Zeile endet mit einem Operator oder die nächste beginnt mit
   // einem (wie in jsMuster).
-  const rechteSeite = (von: number): string => {
-    let d = 0
-    for (let k = von; k < n; k++) {
-      const c = bare[k]
-      if (c === '(' || c === '[' || c === '{') d++
-      else if (c === ')' || c === ']' || c === '}') {
-        if (d === 0) return bare.slice(von, k)
-        d--
-      } else if (c === ';' && d === 0) return bare.slice(von, k)
-      else if (c === '\n' && d === 0) {
-        const vorher = bare.slice(von, k).trimEnd()
-        const nachher = bare.slice(k + 1).trimStart()
-        if (!/[+\-*/=,(?:&|]$/.test(vorher) && !/^[.+?:&|]/.test(nachher)) return bare.slice(von, k)
-      }
-    }
-    return bare.slice(von)
-  }
+  // Sicherheitsscan 04.12.2026 (F36, G15): gemeinsam mit jsMuster, linear und mit Längengrenze (sicherheit.ts, ausdruckEnde).
+  const rechteSeite = (von: number): string => ausdruckEnde(bare, von)
   // In Number(...) & Co., als Wahl aus einer Liste (LISTE[...]) oder in den Einstellungen von new Request(adresse, ...) bzw.
   // fetch(adresse, ...) trägt eine Stelle keinen fremden Text in eine Adresse (gemessen 27.11.2026 an minipass-fetch: new
   // Request(locationURL, { headers: new Headers(request.headers) }) galt sonst als Abruf einer fremden Adresse).
@@ -710,6 +695,9 @@ function jsonVars(text: string): VarEintrag[] {
   }
   const wert = (pfad: string[], tiefe: number): void => {
     weiter(true)
+    // Sicherheitsscan 04.12.2026 (F39): tiefer als 100 Ebenen ([[[[…) wird nicht mehr abgestiegen (kein Stapelüberlauf); der Aufrufer
+    // geht Zeichen für Zeichen weiter.
+    if (tiefe > 100) return
     const c = bare[i]
     if (c === '{') return objekt(pfad, tiefe)
     if (c === '[') {

@@ -375,6 +375,19 @@ const SCHREIBER_RE = new RegExp(`\\b(${Object.keys(SCHREIBER).join('|')})\\s*\\(
 
 type Kontext = { code: string; paar: Int32Array; fns: Fn[] }
 
+// Sicherheitsscan 04.12.2026 (F35) und Gegenprüfung (G14): Die Herkunft eines Namens hängt von der Stelle nur über "was steht davor"
+// ab. Darum je Funktion, Name und Stufe EINMAL alle Ereignisse vorberechnet (Schreiber-Aufrufe, Anhängen, Zuweisungen, je mit
+// Endstelle und Ergebnis); eine Abfrage vergleicht dann nur noch Stellen. Vorher las jede Abfrage den Körper bis zur Stelle
+// (20000 Mal strcpy + system: 144 s, gemessen 04.12.2026).
+type HPlan = {
+  schreiberErst: number // Ende des ersten Schreibers in den Puffer (Infinity: keiner)
+  schreiberDyn: { ende: number; h: Herkunft } | undefined // erster Schreiber mit fremdem Wert
+  zusammenEnde: number // Ende des ersten Anhängens (+=, <<, .append ...)
+  zuwErst: number // Ende der ersten Zuweisung mit Wert
+  zuwEntscheid: { ende: number; h: Herkunft } | undefined // erste Zuweisung mit fremdem oder unbekanntem Wert
+}
+const planGemerkt = new WeakMap<Kontext, Map<string, HPlan>>()
+
 function herkunft(ausdruck: string, ctx: Kontext, at: number, tiefe = 0): Herkunft {
   const a = schaelen(ausdruck)
   if (a === '' || /^(?:NULL|nullptr|0)$/.test(a)) return { art: 'fest' }
@@ -386,35 +399,85 @@ function herkunft(ausdruck: string, ctx: Kontext, at: number, tiefe = 0): Herkun
   if (!fn) return { art: 'unbekannt' }
   if (fn.params.has(a)) return { art: 'parameter', name: a }
   if (tiefe >= 3) return { art: 'unbekannt' }
-  const koerper = ctx.code.slice(fn.start, at)
-  const basis = fn.start
-  let gesehen = false
+  let plaene = planGemerkt.get(ctx)
+  if (!plaene) planGemerkt.set(ctx, (plaene = new Map()))
+  const schluessel = `${fn.start}|${tiefe}|${a}`
+  let plan = plaene.get(schluessel)
+  if (!plan) plaene.set(schluessel, (plan = herkunftPlan(a, ctx, fn, tiefe)))
+  // Reihenfolge wie bisher: Schreiber, Anhängen, Zuweisungen; gezählt wird nur, was vor der Stelle ganz steht.
+  if (plan.schreiberDyn && plan.schreiberDyn.ende <= at) return plan.schreiberDyn.h
+  if (plan.zusammenEnde <= at) return { art: 'zusammen' }
+  if (plan.zuwEntscheid && plan.zuwEntscheid.ende <= at) return plan.zuwEntscheid.h
+  return plan.schreiberErst <= at || plan.zuwErst <= at ? { art: 'fest' } : { art: 'unbekannt' }
+}
+
+// Zweite Gegenprüfung 04.12.2026: Bei vielen verschiedenen Puffernamen las jeder Plan den ganzen Körper (quadratisch). Darum je
+// Funktion einmal alle Schreiber-Aufrufe nach ihrem Ziel geordnet; Anhängen und Zuweisungen prüft der Plan nur an den Stellen
+// des Namens (Verzeichnis stellenVon).
+type SchreiberAufruf = { ende: number; art: string; args: Arg[] }
+const schreiberGemerkt = new WeakMap<Fn, Map<string, SchreiberAufruf[]>>()
+function schreiberVon(ctx: Kontext, fn: Fn, ziel: string): SchreiberAufruf[] {
+  let karte = schreiberGemerkt.get(fn)
+  if (!karte) {
+    karte = new Map()
+    for (const m of ctx.code.slice(fn.start, fn.ende).matchAll(SCHREIBER_RE)) {
+      const pos = fn.start + (m.index ?? 0)
+      const ende = pos + m[0].length
+      if (!freierAufruf(ctx.code, pos)) continue
+      const args = argumente(ctx.code, ctx.paar, ende - 1)
+      const z = schaelen(args[0]?.t ?? '')
+      const liste = karte.get(z)
+      const eintrag = { ende, art: SCHREIBER[m[1] ?? ''] ?? '', args }
+      if (liste) liste.push(eintrag)
+      else karte.set(z, [eintrag])
+    }
+    schreiberGemerkt.set(fn, karte)
+  }
+  return karte.get(ziel) ?? []
+}
+const ANHANG_NACH = /\s*(?:\+=|<<|\.\s*(?:append|insert|replace|Format|AppendFormat|Append)\s*\()/y
+const ZUW_NACH = /\s*(?:\[[^\]]{0,500}\]\s*)?(?:=(?!=)|(?=[({]))/y
+
+function herkunftPlan(a: string, ctx: Kontext, fn: Fn, tiefe: number): HPlan {
+  const plan: HPlan = { schreiberErst: Infinity, schreiberDyn: undefined, zusammenEnde: Infinity, zuwErst: Infinity, zuwEntscheid: undefined }
   // Schreiber, die den Puffer füllen
-  for (const m of koerper.matchAll(SCHREIBER_RE)) {
-    const pos = basis + (m.index ?? 0)
-    if (!freierAufruf(ctx.code, pos)) continue
-    const args = argumente(ctx.code, ctx.paar, pos + m[0].length - 1)
-    if (schaelen(args[0]?.t ?? '') !== a) continue
-    gesehen = true
-    const art = SCHREIBER[m[1] ?? '']
+  for (const { ende, art, args } of schreiberVon(ctx, fn, a)) {
+    plan.schreiberErst = Math.min(plan.schreiberErst, ende)
+    if (plan.schreiberDyn) continue
     for (const r of args.slice(1)) {
       const s = schaelen(r.t)
       if (s === '' || LITERAL.test(s) || GROESSE.test(s) || /^(?:NULL|nullptr)$/.test(s)) continue
-      if (art === 'format' || art === 'anhang') return { art: 'puffer', name: a }
+      if (art === 'format' || art === 'anhang') {
+        plan.schreiberDyn = { ende, h: { art: 'puffer', name: a } }
+        break
+      }
       const h = herkunft(r.t, ctx, r.at, tiefe + 1)
-      if (DYNAMISCH.has(h.art)) return h
+      if (DYNAMISCH.has(h.art)) {
+        plan.schreiberDyn = { ende, h }
+        break
+      }
     }
   }
-  const n = esc(a)
-  if (new RegExp(`(?<![\\w.>])${n}\\s*(?:\\+=|<<)|(?<![\\w.>])${n}\\s*\\.\\s*(?:append|insert|replace|Format|AppendFormat|Append)\\s*\\(`).test(koerper)) return { art: 'zusammen' }
+  const stellen = stellenVon(ctx.code, fn, a)
+  // Anhängen: a += x;  a << x;  a.append(x) ...
+  for (const p of stellen) {
+    ANHANG_NACH.lastIndex = p + a.length
+    if (!ANHANG_NACH.exec(ctx.code)) continue
+    plan.zusammenEnde = ANHANG_NACH.lastIndex
+    break
+  }
   // Zuweisungen und Anfangswerte: a = x;  T a = x;  T a(x);  T a{x};
-  const zuw = new RegExp(`(?<![\\w.>])${n}\\s*(?:\\[[^\\]]*\\])?\\s*(?:=(?!=)|(?=[({]))`, 'g')
-  for (const m of koerper.matchAll(zuw)) {
-    const pos = basis + (m.index ?? 0) + m[0].length
+  for (const stelle of stellen) {
+    if (plan.zuwEntscheid) break
+    ZUW_NACH.lastIndex = stelle + a.length
+    if (!ZUW_NACH.exec(ctx.code)) continue
+    const pos = ZUW_NACH.lastIndex
+    // vorher galt die Zuweisung nur, wenn sie samt "(" bzw. "=" vor der Stelle stand
+    const ende = ctx.code[pos] === '(' || ctx.code[pos] === '{' ? pos + 1 : pos
     let wert: Arg | undefined
     if (ctx.code[pos] === '(' || ctx.code[pos] === '{') {
       // T a(x) ist eine Erklärung nur mit einem Typ davor (sonst ist es ein Aufruf a(x))
-      const [, typ] = wortBis(ctx.code, vor(ctx.code, basis + (m.index ?? 0) - 1))
+      const [, typ] = wortBis(ctx.code, vor(ctx.code, stelle - 1))
       if (typ === '' || KEIN_NAME.has(typ) || typ === 'return') continue
       const args = argumente(ctx.code, ctx.paar, pos)
       wert = args[0] ? { t: args.map(x => x.t).join(','), at: args[0].at } : undefined
@@ -433,17 +496,17 @@ function herkunft(ausdruck: string, ctx: Kontext, at: number, tiefe = 0): Herkun
       wert = { t: ctx.code.slice(pos, k), at: pos }
     }
     if (!wert) continue
-    gesehen = true
+    plan.zuwErst = Math.min(plan.zuwErst, ende)
     const w = wert.t.trim()
     if (/^\{[\s\S]*\}$/.test(w)) {
       const innen = w.slice(1, -1).trim()
       if (innen === '' || LITERAL.test(innen) || /^0$/.test(innen)) continue
     }
     const h = herkunft(wert.t, ctx, wert.at, tiefe + 1)
-    if (DYNAMISCH.has(h.art)) return h.art === 'parameter' ? h : { art: h.art, name: h.name ?? a }
-    if (h.art === 'unbekannt') return { art: 'unbekannt' }
+    if (DYNAMISCH.has(h.art)) plan.zuwEntscheid = { ende, h: h.art === 'parameter' ? h : { art: h.art, name: h.name ?? a } }
+    else if (h.art === 'unbekannt') plan.zuwEntscheid = { ende, h: { art: 'unbekannt' } }
   }
-  return gesehen ? { art: 'fest' } : { art: 'unbekannt' }
+  return plan
 }
 
 // ---- Die Regeln
@@ -514,6 +577,8 @@ function zielVor(code: string, at: number): string | undefined {
 // im Juliet-Prüfsatz: die "Sink"-Funktionen prüfen und schliessen selbst).
 const BENUTZT_SOFORT = /^(?:mem\w*|str\w*|wcs\w*|_?mbs\w*|_?tcs\w*|w?printf|puts|fputs|fgets|fgetws|fread|fwrite|\w*ZeroMemory|\w*CopyMemory|\w*FillMemory|\w*MoveMemory|StringC\w+|lstr\w+|printLine|printWLine|SetEvent|ResetEvent|PulseEvent|FlushFileBuffers|SetEndOfFile|GetFileType|CancelIo|sizeof|_msize)$/
 function uebergabe(code: string, p: number, laenge: number): boolean {
+  // erst die billige Bedingung danach (zweite Gegenprüfung 04.12.2026: g(h,h,...) mit 500000 Stellen las je Stelle 80 Zeichen)
+  if (!/^\s*\)/.test(code.slice(p + laenge, p + laenge + 20))) return false
   const davor = /([A-Za-z_]\w*)\s*\(\s*&?\s*$/.exec(code.slice(Math.max(0, p - 80), p))
   if (!davor?.[1] || KEIN_NAME.has(davor[1]) || BENUTZT_SOFORT.test(davor[1])) return false
   return /^\s*\)/.test(code.slice(p + laenge, p + laenge + 20))
@@ -536,6 +601,149 @@ function anweisungsAnfang(code: string, at: number): number {
   let k = at - 1
   while (k >= 0 && code[k] !== ';' && code[k] !== '{' && code[k] !== '}') k--
   return k + 1
+}
+
+// C-HANDLE-LECK, Sicherheitsscan 04.12.2026 (F35) und Gegenprüfung (G14): je Funktion einmal ein Verzeichnis, wo jeder Name steht
+// (nicht nach . oder ->), und je Name die Prüfungen nur einmal. Vorher liefen je Handle drei Muster über den ganzen Körper (20000
+// Handles: 38 s, gemessen 04.12.2026). Die Umgebung einer Stelle wird höchstens VORLAUF Zeichen zurück gelesen.
+const VORLAUF = 2000
+// C-HANDLE-VERGLEICH an einer Stelle p des Namens (Länge laenge): Anfang des NULL-Vergleichs, der die Stelle enthält, sonst -1.
+// Formen: if (h) / while (h && ...), NULL == h, !h, h == NULL. Zweite Gegenprüfung 04.12.2026: vorher lief je Stelle ein Suchmuster
+// über 400 Zeichen (g(h,h,...) mit 500000 Stellen: 0,5 s nur dafür); jetzt nur die Zeichen direkt vor und nach der Stelle.
+const NACH_NULL = /\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b/y
+const NACH_BEDINGUNG = /\s*(?:\)|&&|\|\|)/y
+const NACH_FELD_ODER_AUFRUF = /[.[(]|\s*->/y
+const NACH_FELD = /\.|->/y
+const NACH_ZUWEISUNG = /\s*(?:=(?!=)|[({])/y
+function trifftAb(re: RegExp, code: string, at: number): boolean {
+  re.lastIndex = at
+  return re.test(code)
+}
+function vergleichBei(code: string, start: number, p: number, laenge: number): number {
+  const e = p + laenge
+  const k = vorZeichen(code, start, p)
+  const c = k < 0 ? '' : code[k]
+  if (c === '(' && trifftAb(NACH_BEDINGUNG, code, e)) {
+    const w = vorZeichen(code, start, k)
+    const [anfang, wort] = w < 0 ? [-1, ''] : wortBis(code, w)
+    if (wort === 'if' || wort === 'while') return anfang
+  }
+  if (c === '=' && (code[k - 1] === '=' || code[k - 1] === '!') && k - 1 > start && !trifftAb(NACH_FELD, code, e)) {
+    const w = vorZeichen(code, start, k - 1)
+    const wort = w < 0 ? '' : wortBis(code, w)[1]
+    const m = /(?:^|:)(NULL|nullptr|0)$/.exec(wort)
+    if (m?.[1]) return w - m[1].length + 1
+  }
+  if (c === '!' && !trifftAb(NACH_FELD_ODER_AUFRUF, code, e)) return k
+  return trifftAb(NACH_NULL, code, e) ? p : -1
+}
+// Index der ersten Stelle in der aufsteigenden Liste, die nach grenze liegt.
+function ersteNach(stellen: number[], grenze: number): number {
+  let lo = 0
+  let hi = stellen.length
+  while (lo < hi) {
+    const mitte = (lo + hi) >> 1
+    if ((stellen[mitte] ?? 0) <= grenze) lo = mitte + 1
+    else hi = mitte
+  }
+  return lo
+}
+type Leck = { erklaert: number; geschlossen: boolean; entkommt: boolean; weiter: boolean }
+const namenGemerkt = new WeakMap<Fn, Map<string, number[]>>()
+const leckGemerkt = new WeakMap<Fn, Map<string, Leck>>()
+function stellenVon(code: string, fn: Fn, name: string): number[] {
+  let karte = namenGemerkt.get(fn)
+  if (!karte) {
+    karte = new Map()
+    for (const m of code.slice(fn.start, fn.ende).matchAll(/[A-Za-z_]\w*/g)) {
+      const p = fn.start + (m.index ?? 0)
+      if (/[\w.>]/.test(code[p - 1] ?? '')) continue
+      const liste = karte.get(m[0])
+      if (liste) liste.push(p)
+      else karte.set(m[0], [p])
+    }
+    namenGemerkt.set(fn, karte)
+  }
+  return karte.get(name) ?? []
+}
+// Zweite Gegenprüfung 04.12.2026: Je Stelle las leckBild bis VORLAUF Zeichen zurück (g(h,h,...) mit 500000 Stellen: Milliarden
+// Schritte). Darum je Funktion einmal vorberechnet, wo vor jeder Stelle die letzte Grenze bzw. das letzte Schlüsselwort beginnt;
+// eine Abfrage vergleicht dann nur noch zwei Zahlen.
+type LeckKarte = { satzA: Int32Array; satzB: Int32Array; typWort: Int32Array; rueckgabe: Int32Array; huelle: Int32Array }
+const leckKarten = new WeakMap<Fn, LeckKarte>()
+// a[i]: Beginn des letzten Treffers von re, der bis fn.start + i ganz steht, sonst -1.
+function letzteVor(code: string, fn: Fn, re: RegExp): Int32Array {
+  const a = new Int32Array(fn.ende - fn.start + 1).fill(-1)
+  for (const m of code.slice(fn.start, fn.ende).matchAll(re)) {
+    const e = (m.index ?? 0) + m[0].length
+    if (e < a.length) a[e] = fn.start + (m.index ?? 0)
+  }
+  for (let i = 1; i < a.length; i++) if ((a[i] ?? -1) < (a[i - 1] ?? -1)) a[i] = a[i - 1] ?? -1
+  return a
+}
+function leckKarte(code: string, fn: Fn): LeckKarte {
+  let k = leckKarten.get(fn)
+  if (!k) {
+    k = {
+      satzA: letzteVor(code, fn, /[;{}()=]/g),
+      satzB: letzteVor(code, fn, /;/g),
+      typWort: letzteVor(code, fn, /\b(?:HANDLE|HKEY|auto|PHANDLE)\b/g),
+      rueckgabe: letzteVor(code, fn, /\breturn\b/g),
+      huelle: letzteVor(code, fn, /\b(?:unique_handle|unique_hkey|unique_hfile|unique_event|CHandle|CRegKey|unique_ptr)\b/g),
+    }
+    leckKarten.set(fn, k)
+  }
+  return k
+}
+// Steht im Satz vor p (ab der letzten Grenze, höchstens VORLAUF Zeichen zurück) ein Treffer der Liste wort?
+function imSatz(fn: Fn, p: number, grenze: Int32Array, wort: Int32Array): boolean {
+  const i = p - fn.start
+  const anfang = Math.max(fn.start, p - VORLAUF, (grenze[i] ?? -1) + 1)
+  return (wort[i] ?? -1) >= anfang
+}
+// Letztes Zeichen vor p, das kein Leerraum ist (Index, sonst -1), höchstens VORLAUF zurück.
+function vorZeichen(code: string, start: number, p: number): number {
+  let k = p - 1
+  const halt = Math.max(start, p - VORLAUF)
+  while (k >= halt && /\s/.test(code[k] ?? '')) k--
+  return k >= halt ? k : -1
+}
+// Erstes Zeichen ab p, das kein Leerraum ist (sonst Leertext), höchstens VORLAUF weit.
+function nachZeichen(code: string, p: number): string {
+  let k = p
+  const halt = Math.min(code.length, p + VORLAUF)
+  while (k < halt && /\s/.test(code[k] ?? '')) k++
+  return k < halt ? (code[k] ?? '') : ''
+}
+// Wort direkt vor der Klammer bei klammer (ohne Leerraum dazwischen), z. B. "CloseHandle" in "CloseHandle (".
+function wortVorKlammer(code: string, start: number, klammer: number): string {
+  const k = vorZeichen(code, start, klammer)
+  return k < 0 ? '' : wortBis(code, k)[1]
+}
+function leckBild(code: string, fn: Fn, name: string, schliesser: string): Leck {
+  let karte = leckGemerkt.get(fn)
+  if (!karte) leckGemerkt.set(fn, (karte = new Map()))
+  const schluessel = `${schliesser}|${name}`
+  const alt = karte.get(schluessel)
+  if (alt) return alt
+  const b: Leck = { erklaert: Infinity, geschlossen: false, entkommt: false, weiter: false }
+  const lk = leckKarte(code, fn)
+  for (const p of stellenVon(code, fn, name)) {
+    const vk = vorZeichen(code, fn.start, p)
+    const vorC = vk < 0 ? '' : (code[vk] ?? '')
+    const vorWort = vorC === '(' ? wortVorKlammer(code, fn.start, vk) : ''
+    const nachC = nachZeichen(code, p + name.length)
+    const imSchliesser = vorWort === schliesser || vorWort.endsWith(`::${schliesser}`)
+    if (b.erklaert === Infinity && imSatz(fn, p, lk.satzA, lk.typWort)) b.erklaert = p
+    const zu = nachC === ')'
+    if (zu && imSchliesser) b.geschlossen = true
+    if (imSatz(fn, p, lk.satzB, lk.rueckgabe) || (vorC === '=' && ';,)'.includes(nachC) && nachC !== '') ||
+      (zu && /(?:^|::)(?:std::move|reset|Attach|attach)$/.test(vorWort)) ||
+      (vorC === '(' && (nachC === ',' || nachC === ')') && imSatz(fn, p, lk.satzB, lk.huelle))) b.entkommt = true
+    if (!b.weiter && uebergabe(code, p, name.length) && !imSchliesser) b.weiter = true
+  }
+  karte.set(schluessel, b)
+  return b
 }
 
 export function cmusterBefunde(text: string, file: string): SFund[] {
@@ -658,12 +866,23 @@ export function cmusterBefunde(text: string, file: string): SFund[] {
     const name = zielVor(code, at)
     if (!name) continue
     const fn = fnBei(fns, at)
-    const bisEnde = fn ? fn.ende : code.length
-    let bereich = code.slice(zu + 1, bisEnde)
     const n = esc(name).replace(/(\\\.|->)/g, '\\s*$1\\s*')
+    const muster = new RegExp(`(?<![\\w.>])${n}\\s*(?:==|!=)\\s*(?:NULL|nullptr|0)\\b|\\b(?:NULL|nullptr|0)\\s*(?:==|!=)\\s*${n}(?![\\w.]|->)|!\\s*${n}(?![\\w.\\[(]|\\s*->)|\\b(?:if|while)\\s*\\(\\s*${n}\\s*(?:\\)|&&|\\|\\|)`, 'g')
+    if (fn && /^[A-Za-z_]\w*$/.test(name)) {
+      // Gegenprüfung 04.12.2026 (G14): nur die Stellen des Namens prüfen (Verzeichnis je Funktion), nicht je Handle den ganzen
+      // Rest der Funktion (20000 Handles: 24 s, gemessen 04.12.2026). Schluss bei der nächsten Zuweisung an den Namen.
+      const stellen = stellenVon(code, fn, name)
+      for (let i = ersteNach(stellen, zu); i < stellen.length; i++) {
+        const p = stellen[i] ?? 0
+        if (trifftAb(NACH_ZUWEISUNG, code, p + name.length)) break
+        const a = vergleichBei(code, zu + 1, p, name.length)
+        if (a > zu) vergleich(a, fnName)
+      }
+      continue
+    }
+    let bereich = code.slice(zu + 1, fn ? fn.ende : code.length)
     const neu = new RegExp(`(?<![\\w.>])${n}\\s*=(?!=)`).exec(bereich)
     if (neu) bereich = bereich.slice(0, neu.index)
-    const muster = new RegExp(`(?<![\\w.>])${n}\\s*(?:==|!=)\\s*(?:NULL|nullptr|0)\\b|\\b(?:NULL|nullptr|0)\\s*(?:==|!=)\\s*${n}(?![\\w.]|->)|!\\s*${n}(?![\\w.\\[(]|\\s*->)|\\b(?:if|while)\\s*\\(\\s*${n}\\s*(?:\\)|&&|\\|\\|)`, 'g')
     for (const v of bereich.matchAll(muster)) vergleich(zu + 1 + (v.index ?? 0), fnName)
   }
 
@@ -725,18 +944,11 @@ export function cmusterBefunde(text: string, file: string): SFund[] {
       name = zielVor(code, at)
     }
     if (!name || !/^[A-Za-z_]\w*$/.test(name) || /^m_/.test(name) || fn.params.has(name)) continue
-    const koerper = code.slice(fn.start, fn.ende)
-    const n = esc(name)
-    // nur lokale Variablen (sonst ist es ein Feld oder ein globaler Wert)
-    if (!new RegExp(`\\b(?:HANDLE|HKEY|auto|PHANDLE)\\b[^;{}()=]*(?<![\\w.>])${n}\\b`).test(code.slice(fn.start, at + 1))) continue
     const schliesser = LECK_FN[fnName] ?? 'CloseHandle'
-    if (new RegExp(`\\b${schliesser}\\s*\\(\\s*${n}\\s*\\)`).test(koerper)) continue
-    if (new RegExp(`\\breturn\\b[^;]*(?<![\\w.>])${n}\\b|=\\s*${n}\\s*[;,)]|std::move\\s*\\(\\s*${n}\\s*\\)|\\b(?:reset|Attach|attach)\\s*\\(\\s*${n}\\s*\\)|\\b(?:unique_handle|unique_hkey|unique_hfile|unique_event|CHandle|CRegKey|unique_ptr)\\b[^;]*\\(\\s*${n}\\s*[,)]`).test(koerper)) continue
-    let weiter = false
-    for (const u of koerper.matchAll(new RegExp(`(?<![\\w.>])${n}(?!\\w)`, 'g'))) {
-      if (uebergabe(code, fn.start + (u.index ?? 0), u[0].length) && !new RegExp(`\\b${schliesser}\\s*\\(\\s*$`).test(code.slice(0, fn.start + (u.index ?? 0)))) weiter = true
-    }
-    if (weiter) continue
+    const b = leckBild(code, fn, name, schliesser)
+    // nur lokale Variablen (sonst ist es ein Feld oder ein globaler Wert): eine Erklärung HANDLE/HKEY/auto ... name bis zur Stelle
+    if (b.erklaert + name.length > at + 1) continue
+    if (b.geschlossen || b.entkommt || b.weiter) continue
     melden(at, 'C-HANDLE-LECK', false,
       `${fnName}() öffnet «${name}», aber diese Funktion schliesst es nie mit ${schliesser}(${name}) - jeder Aufruf lässt einen Handle offen (Datei bleibt gesperrt, Handles gehen aus). ${schliesser} auf jedem Weg aufrufen oder eine Hülle wie wil::unique_handle nehmen.`,
       `${fnName}() opens «${name}», but this function never closes it with ${schliesser}(${name}) - every call leaks a handle (file stays locked, handles run out). Call ${schliesser} on every path or use a wrapper such as wil::unique_handle.`)

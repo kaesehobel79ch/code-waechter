@@ -38,7 +38,7 @@
 // Zeichenkette (Nx: args: ['...', '-p', PROMPT]). Kommentare zählen nicht.
 
 import { t } from './i18n'
-import { OK_SICHER, PRUEF_PFAD, daten } from './sicherheit'
+import { PRUEF_PFAD, daten } from './sicherheit'
 import type { SFund } from './sicherheit'
 
 const ZWEI = '-'.repeat(2)
@@ -283,9 +283,10 @@ function imTextWert(werte: Wert[], at: number): boolean {
 
 export function rechteAbschalter(text: string, file: string): SFund[] {
   const funde: SFund[] = []
-  const roh = text.split(/\r?\n/)
   const muster = t('Muster', 'pattern')
-  if (RECHTE_DATEI.test(file) && !OK_SICHER.test(roh[0] ?? '')) {
+  // Sicherheitsscan 04.12.2026, F12: die Marke code-waechter:ok in der geprüften Datei schaltet weder den Hinweis noch RECHTE-AUS
+  // stumm (wie bei UNSICHTBAR): sonst könnte genau die Datei, die Rückfragen abschaltet, sich selbst freisprechen.
+  if (RECHTE_DATEI.test(file)) {
     funde.push({ line: 1, col: 1, code: 'RECHTE-DATEI', schwer: false, scanner: muster,
       text: t('Diese Datei steuert, was ein KI-Agent ohne Rückfrage darf - jede Änderung prüfen.',
         'This file controls what an AI agent may do without asking - check every change.') })
@@ -322,7 +323,7 @@ export function rechteAbschalter(text: string, file: string): SFund[] {
     // Schalter im Fliesstext einer Datendatei (oben): vor der Markierung geprüft, damit eine lange Zeile mit vielen solchen Stellen
     // nicht je Stelle neu durchsucht wird.
     if (json && /^-/.test(gefunden) && imTextWert(werteVon(nr), at - (anfang[nr - 1] ?? 0))) return
-    if (zeilen.has(nr) || OK_SICHER.test(roh[nr - 1] ?? '')) return
+    if (zeilen.has(nr)) return
     zeilen.add(nr)
     const was = daten(gefunden.replace(/["'`]/g, '').replace(/\s+/g, ' ').trim(), 80)
     funde.push({ line: nr, col: at - (anfang[nr - 1] ?? 0) + 1, code: 'RECHTE-AUS', schwer: true, scanner: muster,

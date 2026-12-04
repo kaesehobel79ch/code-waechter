@@ -286,11 +286,15 @@ export function jsFehlerBefunde(text: string, file: string): SFund[] {
     if (orig) funktionen.set(m[1] ?? '', orig)
   }
   const aufrufe: { at: number; offen: number; art: string }[] = []
+  // F29 (Sicherheitsscan 04.12.2026): Namen kommen aus der Datei ("x as <beliebig>"); nur einfache Namen gehen in ein Suchmuster.
+  const EINFACH = /^[A-Za-z_$][\w$]*$/
   const esc = (s: string) => s.replace(/\$/g, '\\$')
   for (const [name, orig] of funktionen) {
+    if (!EINFACH.test(name)) continue
     for (const m of bare.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(name)}\s*\(`, 'g'))) aufrufe.push({ at: m.index ?? 0, offen: (m.index ?? 0) + m[0].length - 1, art: orig })
   }
   for (const modul of module) {
+    if (!EINFACH.test(modul)) continue
     for (const m of bare.matchAll(new RegExp(String.raw`(?<![\w$.])${esc(modul)}\s*\.\s*(${CP_FUNKTIONEN.join('|')})\s*\(`, 'g'))) {
       aufrufe.push({ at: m.index ?? 0, offen: (m.index ?? 0) + m[0].length - 1, art: m[1] ?? '' })
     }

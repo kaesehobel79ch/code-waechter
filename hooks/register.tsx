@@ -9,8 +9,8 @@ import { gameChecks } from './spiele'
 import { windowsChecks } from './windows'
 import { HARD_CODE, hardeningChecks, type HardFinding } from './haertung'
 import { clearExeCache, isAbsolute, resolveExe } from './prozess'
-import { berichtBlock, berichtNeu, berichtScanBlock, einbindungGrund, kopierAufruf, scannen, scannenOrdner } from './sicherheit'
-import type { Ergebnis, Umgebung } from './sicherheit'
+import { berichtBlock, berichtNeu, berichtScanBlock, einbindungGrund, einbindungKette, kopierAufruf, scannen, scannenOrdner, zeileVon } from './sicherheit'
+import type { EintragArt, Ergebnis, Umgebung } from './sicherheit'
 import { OHNE_ENDUNG, TEXT_DATEI, skriptKopf, textBefunde, zusatzBefunde } from './zusatz'
 import { istPaketDatei, neuePakete, paketePruefen } from './pakete'
 import type { PaketUmgebung } from './pakete'
@@ -109,6 +109,7 @@ const KINDS: Record<string, Kind[]> = {
   json: ['json'],
   jsonc: ['jsonc'],
   sh: ['bash'],
+  bash: ['bash'], // F23 (Scan 04.12.2026): ohne Eintrag fehlten unsichtbare Zeichen und RECHTE-AUS
   ps1: ['powershell'],
   psm1: ['powershell'],
   php: ['php'],
@@ -317,6 +318,13 @@ const NO_CHECKER: Record<string, string> = {
   gleam: 'Gleam',
   hx: 'Haxe',
   vala: 'Vala',
+  // F23 (Scan 04.12.2026): Skripte und Einstellungen ohne Prüfprogramm; mit Eintrag laufen wenigstens unsichtbare Zeichen und RECHTE-AUS.
+  fish: 'Fish-Skript',
+  ksh: 'KornShell-Skript',
+  json5: 'JSON5',
+  vbs: 'VBScript',
+  wsf: 'Windows Script File',
+  hta: 'HTML-Anwendung (.hta)',
 }
 for (const ext of Object.keys(NO_CHECKER)) KINDS[ext] = KINDS[ext] ?? ['nochecker']
 
@@ -397,14 +405,16 @@ function foldPath(path: string): string {
 // ein Ordner "D:\Proje?te" mit U+212A statt "k" galt dann als freigegeben, ist für Windows aber ein anderer.
 // Gegenprüfung 04.12.2026: auch Umlaute und andere Nicht-ASCII-Buchstaben klein ("D:\KÄSE" ist für Windows "D:\Käse"), aber nur,
 // wenn das Ergebnis ein einzelnes Nicht-ASCII-Zeichen bleibt - so wird das Kelvin-Zeichen nie zum "k".
+// Sicherheitsscan 04.12.2026, F7: NTFS vergleicht Nicht-ASCII-Zeichen über ihren Grossbuchstaben (Upcase-Tabelle), nicht über den
+// Kleinbuchstaben: "ẞ" (U+1E9E) und "ß" sind dort verschieden, ebenso das Ohm-Zeichen U+2126 und "ω". Darum gross statt klein.
 function collapsePath(path: string): string {
   return [...foldPath(path)]
     .map(c => {
       const code = c.charCodeAt(0)
       if (code >= 0x41 && code <= 0x5a) return c.toLowerCase()
       if (code <= 0x7f) return c
-      const klein = c.toLowerCase()
-      return [...klein].length === 1 && klein.charCodeAt(0) > 0x7f ? klein : c
+      const gross = c.toUpperCase()
+      return [...gross].length === 1 && gross.charCodeAt(0) > 0x7f ? gross : c
     })
     .join('')
 }
@@ -471,8 +481,257 @@ async function fremdSperre($: any, file: string, what: string, text?: string): P
   // Nicht lesbar: sperren (das Werkzeug läse die Datei sonst selbst, ihre Einbindungen ungeprüft; Gegenprüfung 04.12.2026).
   const inhalt = text ?? (await readText($, file))
   if (inhalt === undefined) return unchecked(what, t('Datei nicht lesbar, Einbindungen nicht prüfbar (Ordner nicht freigegeben)', 'file not readable, includes cannot be checked (folder not trusted)'))
-  const grund = einbindungGrund(inhalt)
+  // Sicherheitsscan 04.12.2026, F3/F21: auch die eingebundenen Projektdateien und ihr wirklicher Ort (einbindungKette).
+  const grund = einbindungGrund(inhalt) ?? (await einbindungKette(file, inhalt, p => readText($, p), eintragArt($)))
   return grund === undefined ? undefined : unchecked(what, grund)
+}
+
+// Art eines Ordnereintrags für die Einbindungskette, ohne einer Verknüpfung zu folgen (Gegenprüfung G6): die Ordnerliste nennt
+// Symlinks und Junctions selbst (isLink, Art "other"), ohne sie zu öffnen. Ein Kurzname (PROGRA~1) steht nicht in der Liste, Windows
+// löst ihn aber auf: im Zweifel sperren. Punkte und Leerzeichen am Ende entfernt Windows aus Namen. Listen je Kette gemerkt.
+function eintragArt($: any): EintragArt {
+  const listen = new Map<string, Promise<{ name: string; kind: string; isLink: boolean }[] | undefined>>()
+  return async (dir, name) => {
+    const schluessel = dir.toLowerCase()
+    // Fehler beim Auflisten: nur bei einem Eintrag, der sich schon als gewöhnlicher Ordner (keine Verknüpfung) gezeigt hat, oder beim
+    // gemeinsamen Ordner; lässt er sich nicht lesen, findet auch der Übersetzer dort nichts - "fehlt" (Begründung statt Protokoll).
+    if (!listen.has(schluessel)) listen.set(schluessel, Promise.resolve($.fs.list(dir)).catch(() => undefined))
+    const liste = await listen.get(schluessel)
+    if (!liste) return 'fehlt'
+    // Datenstrom (a.h::$DATA) steht nicht in der Ordnerliste, öffnet aber die Datei: wie eine Verknüpfung sperren.
+    if (name.includes(':')) return 'link'
+    const gesucht = name.replace(/[. ]+$/, '').toLowerCase()
+    const e = liste.find(x => x.name.toLowerCase() === gesucht)
+    if (!e) return name.includes('~') ? 'link' : 'fehlt'
+    return e.isLink || e.kind === 'other' ? 'link' : 'ok'
+  }
+}
+
+// Sicherheitsscan 04.12.2026 (F5, F6, F16, F47): Auch rustc (include!, #[path]), Dart Sass (@use, @import, @forward,
+// meta.load-css), tsc (import, require, /// <reference>, @jsxImportSource) und luau-analyze (require) öffnen Pfade aus der Datei.
+// Ein Pfad, der mit \ oder / beginnt, ein Laufwerk nennt oder mit file:, http(s):, smb: oder ftp: anfängt, führt aus dem Projekt
+// (UNC: Anmeldung mit NTLM). Ein include! ohne einfache Zeichenkette (concat!, Makro) lässt sich nicht prüfen und zählt ebenso.
+// Die Wortgrenze steht nur hinter den Wörtern: nach "include!" folgt "(" - zwischen "!" und "(" gäbe es keine Wortgrenze.
+// Unabhängige Gegenprüfung 04.12.2026 (G11/G12): vorher zählte jede Zeichenkette auf einer Zeile mit "path", "use" oder "from"
+// (Fehlalarme bei app.use('/api'), { path: '/about' }, Path::new("/tmp")), und ein Pfad in der nächsten Zeile, in einer Variablen
+// (meta.load-css($u)) oder mit Escapes ("\x5c\x5csrv") ging durch. Jetzt je Sprache: nach dem Schlüsselwort Leerraum und Kommentare
+// überspringen, dann muss eine einfache Zeichenkette folgen; sie wird mit allen Escapes entschlüsselt. Gesucht wird im unveränderten
+// Text, auch in Kommentaren und Zeichenketten (dort höchstens ein Fehlalarm, nie eine Lücke).
+const BEZUG_FREMD = /^\s*(?:[\\/]|[a-z]:|(?:file|https?|smb|ftp):)/i
+const MAX_LITERAL = 4096
+type BezugArt = 'rust' | 'sass' | 'js'
+
+// Nächstes Vorkommen von s ab k; merkt sich den letzten Treffer, damit viele Anfragen in aufsteigender Folge linear bleiben.
+// Der Treffer gilt nur, wenn die Anfrage nicht vor der gemerkten Suche beginnt (zweite Gegenprüfung 04.12.2026: eine spätere
+// Suche weiter vorne bekam sonst ein Kommentarende weit hinten und übersprang ein #[path]).
+function sucher(text: string): (s: string, k: number) => number {
+  const letzt = new Map<string, { ab: number; bei: number }>()
+  return (s, k) => {
+    const alt = letzt.get(s)
+    if (alt !== undefined && alt.ab <= k && (alt.bei < 0 || alt.bei >= k)) return alt.bei
+    const bei = text.indexOf(s, k)
+    letzt.set(s, { ab: k, bei })
+    return bei
+  }
+}
+
+// Ende eines Rust-Attributs ab start (hinter dem "["): Index der schliessenden "]", -1 wenn es nach MAX_ATTRIBUT Zeichen nicht
+// geschlossen ist. Zeichenketten, Zeichen ('x', '\'') und Kommentare zählen nicht mit.
+const MAX_ATTRIBUT = 4 * 4096
+function attributEnde(text: string, start: number, finde: (s: string, k: number) => number): number {
+  const bis = Math.min(text.length, start + MAX_ATTRIBUT)
+  let d = 1
+  let j = start
+  while (j < bis) {
+    const c = text[j] ?? ''
+    if (c === '"' || (c === 'r' && !/\w/.test(text[j - 1] ?? '') && /^r#*"/.test(text.slice(j, j + 300)))) {
+      const lit = literalBei(text, j, 'rust')
+      j = lit ? Math.max(lit.ende, j + 1) : j + 1
+      continue
+    }
+    if (c === "'") {
+      const zu = text[j + 1] === '\\' ? text.indexOf("'", j + 3) : text[j + 2] === "'" ? j + 2 : -1
+      if (zu > 0 && zu - j < 14) {
+        j = zu + 1
+        continue
+      }
+    }
+    if (c === '/' && (text[j + 1] === '/' || text[j + 1] === '*')) {
+      j = Math.max(ueberspringen(text, j, finde), j + 1)
+      continue
+    }
+    if (c === '[' || c === '(' || c === '{') d++
+    else if (c === ']' || c === ')' || c === '}') {
+      d--
+      if (d === 0) return j
+    }
+    j++
+  }
+  return -1
+}
+
+// Leerraum und Kommentare ab k überspringen.
+function ueberspringen(text: string, k: number, finde: (s: string, k: number) => number): number {
+  while (k < text.length) {
+    const c = text[k] ?? ''
+    if (/\s/.test(c)) k++
+    else if (c === '/' && text[k + 1] === '/') {
+      const e = finde('\n', k)
+      k = e < 0 ? text.length : e
+    } else if (c === '/' && text[k + 1] === '*') {
+      const e = finde('*/', k + 2)
+      k = e < 0 ? text.length : e + 2
+    } else break
+  }
+  return k
+}
+
+// Zeichenkette ab k: wert ist der entschlüsselte Inhalt; undefined, wenn er berechnet wird (${...}, #{...}) oder zu lang ist.
+function literalBei(text: string, k: number, art: BezugArt): { wert: string | undefined; ende: number } | undefined {
+  let q = text[k] ?? ''
+  let roh = -1 // Rust r#"..."#: Zahl der #
+  if (art === 'rust' && q === 'r' && /^r#*"/.test(text.slice(k, k + 300))) {
+    roh = /^r(#*)"/.exec(text.slice(k, k + 300))?.[1]?.length ?? 0
+    k += roh + 1
+    q = '"'
+  }
+  if (!(q === '"' || (q === "'" && art !== 'rust') || (q === '`' && art === 'js'))) return undefined
+  const teile: string[] = []
+  let j = k + 1
+  const bis = Math.min(text.length, k + 1 + MAX_LITERAL)
+  while (j < bis) {
+    const c = text[j] ?? ''
+    if (roh >= 0) {
+      if (c === '"' && text.startsWith('#'.repeat(roh), j + 1)) return { wert: teile.join(''), ende: j + 1 + roh }
+      teile.push(c)
+      j++
+      continue
+    }
+    if (c === q) return { wert: teile.join(''), ende: j + 1 }
+    if ((q === '`' && c === '$' && text[j + 1] === '{') || (art === 'sass' && c === '#' && text[j + 1] === '{')) return { wert: undefined, ende: j }
+    if (c === '\n' && art !== 'rust' && q !== '`') return { wert: teile.join(''), ende: j }
+    if (c !== '\\') {
+      teile.push(c)
+      j++
+      continue
+    }
+    const n = text[j + 1] ?? ''
+    if (n === '\r' || n === '\n') {
+      // Fortsetzung: JS und Sass entfernen nur den Umbruch, Rust auch den Leerraum danach
+      j += n === '\r' && text[j + 2] === '\n' ? 3 : 2
+      if (art === 'rust') while (j < bis && /\s/.test(text[j] ?? '')) j++
+      continue
+    }
+    let m: RegExpExecArray | null
+    const rest = text.slice(j, j + 12)
+    if (art === 'sass' && (m = /^\\([0-9a-fA-F]{1,6})[ \t\n]?/.exec(rest))) teile.push(String.fromCodePoint(Math.min(Number.parseInt(m[1] ?? '0', 16), 0x10ffff)))
+    else if (art !== 'sass' && (m = /^\\x([0-9a-fA-F]{2})/.exec(rest))) teile.push(String.fromCharCode(Number.parseInt(m[1] ?? '0', 16)))
+    else if (art !== 'sass' && (m = /^\\u\{([0-9a-fA-F]{1,6})\}/.exec(rest))) teile.push(String.fromCodePoint(Math.min(Number.parseInt(m[1] ?? '0', 16), 0x10ffff)))
+    else if (art === 'js' && (m = /^\\u([0-9a-fA-F]{4})/.exec(rest))) teile.push(String.fromCharCode(Number.parseInt(m[1] ?? '0', 16)))
+    else {
+      m = /^\\[\s\S]/.exec(rest)
+      teile.push(n)
+    }
+    j += m?.[0].length ?? 2
+  }
+  return { wert: undefined, ende: j }
+}
+
+export function fremderBezug(text: string, file: string): string | undefined {
+  const endung = file.toLowerCase().replace(/^.*\./, '')
+  const art: BezugArt = endung === 'rs' ? 'rust' : endung === 'scss' || endung === 'sass' ? 'sass' : 'js'
+  const finde = sucher(text)
+  const zeile = (pos: number) => `${t('Zeile', 'line')} ${zeileVon(text, pos)}: `
+  const berechnet = (pos: number, was: string) => zeile(pos) + t(`${was} ohne einfache Zeichenkette`, `${was} without a plain string`)
+  // Zeichenkette nach dem Schlüsselwort prüfen: fremd -> Meldung; pflicht: ohne einfache Zeichenkette ebenfalls Meldung.
+  const pruefe = (pos: number, k: number, was: string, pflicht: boolean): { meldung?: string; ende: number } => {
+    const a = ueberspringen(text, k, finde)
+    const lit = literalBei(text, a, art)
+    if (!lit) return pflicht ? { meldung: berechnet(pos, was), ende: a } : { ende: a }
+    if (lit.wert === undefined) return pflicht ? { meldung: berechnet(pos, was), ende: lit.ende } : { ende: lit.ende }
+    return BEZUG_FREMD.test(lit.wert) ? { meldung: zeile(pos) + lit.wert.trim(), ende: lit.ende } : { ende: lit.ende }
+  }
+  if (art === 'rust') {
+    // Zweite Gegenprüfung 04.12.2026: zwischen Wort und "!" bzw. "as" und zwischen "#" und "[" darf ein Kommentar stehen.
+    for (const m of text.matchAll(/\binclude(?:_str|_bytes)?\b/g)) {
+      const pos = m.index ?? 0
+      let k = ueberspringen(text, pos + m[0].length, finde)
+      if (text.startsWith('as', k) && !/\w/.test(text[k + 2] ?? '')) return zeile(pos) + t('include! unter einem anderen Namen', 'include! under another name')
+      if (text[k] !== '!') continue
+      k = ueberspringen(text, k + 1, finde)
+      if (!'([{'.includes(text[k] ?? 'x')) return berechnet(pos, 'include!')
+      const r = pruefe(pos, k + 1, 'include!', true)
+      if (r.meldung) return r.meldung
+      if (!')]}'.includes(text[ueberspringen(text, r.ende, finde)] ?? 'x')) return berechnet(pos, 'include!')
+    }
+    // #[path = "..."] und #[cfg_attr(..., path = "...")]: in jedem Attribut bis zu seiner schliessenden Klammer (Zeichenketten und
+    // Kommentare zählen nicht mit). Ein Attribut, das nach MAX_ATTRIBUT Zeichen nicht geschlossen ist, sperrt (vorher wurde nur in
+    // den ersten 4096 Zeichen gesucht, ein "path" dahinter ging durch).
+    let bisher = 0
+    for (const m of text.matchAll(/#/g)) {
+      const p0 = m.index ?? 0
+      if (p0 < bisher) continue
+      let k = ueberspringen(text, p0 + 1, finde)
+      if (text[k] === '!') k = ueberspringen(text, k + 1, finde)
+      if (text[k] !== '[') continue
+      const start = k + 1
+      const ende = attributEnde(text, start, finde)
+      if (ende < 0) return zeile(p0) + t('Attribut zu lang oder nicht geschlossen', 'attribute too long or not closed')
+      bisher = ende
+      for (const p of text.slice(start, ende).matchAll(/\bpath\b/g)) {
+        const pos = start + (p.index ?? 0)
+        const a = ueberspringen(text, pos + 4, finde)
+        if (text[a] !== '=') continue
+        const r = pruefe(pos, a + 1, '#[path]', true)
+        if (r.meldung) return r.meldung
+      }
+    }
+    return undefined
+  }
+  if (art === 'sass') {
+    for (const m of text.matchAll(/@(?:use|forward|import)\b/gi)) {
+      let k = (m.index ?? 0) + m[0].length
+      for (let n = 0; n < 100; n++) {
+        const a = ueberspringen(text, k, finde)
+        if (/^url\s*\(/i.test(text.slice(a, a + 8))) break // reines CSS, Sass lädt es nicht
+        const r = pruefe(m.index ?? 0, a, '@use/@import', true)
+        if (r.meldung) return r.meldung
+        k = ueberspringen(text, r.ende, finde)
+        if (text[k] !== ',') break
+        k++
+      }
+    }
+    for (const m of text.matchAll(/\bload-css\s*\(/gi)) {
+      const r = pruefe(m.index ?? 0, (m.index ?? 0) + m[0].length, 'load-css', true)
+      if (r.meldung) return r.meldung
+    }
+    return undefined
+  }
+  // TypeScript/JavaScript: from "...", import "...", import("..."), require("..."); tsc öffnet nur einfache Zeichenketten.
+  for (const m of text.matchAll(/(?<![\w$.])(?:from|import|require)\b/g)) {
+    const pos = m.index ?? 0
+    let k = ueberspringen(text, pos + m[0].length, finde)
+    if (text[k] === '(' && m[0] !== 'from') k++
+    const r = pruefe(pos, k, m[0], false)
+    if (r.meldung) return r.meldung
+  }
+  for (const m of text.matchAll(/<reference\b|@jsxImportSource\b/g)) {
+    const pos = m.index ?? 0
+    const z = text.slice(pos, Math.min(text.length, pos + 400)).split('\n')[0] ?? ''
+    for (const w of z.matchAll(/=\s*(["'])([^"'\n]*)\1|@jsxImportSource\s+([^\s*]+)/g)) {
+      const wert = w[2] ?? w[3] ?? ''
+      if (BEZUG_FREMD.test(wert)) return zeile(pos) + wert.trim()
+    }
+  }
+  return undefined
+}
+
+// Sperre für diese Prüfer ausserhalb freigegebener Ordner: nicht lesbar, Einbindung wie bei C/C++ oder fremder Bezug -> nicht geprüft.
+async function bezugSperre($: any, file: string, what: string): Promise<Outcome | undefined> {
+  const gesperrt = await fremdSperre($, file, what)
+  if (gesperrt || (await isTrusted($, file))) return gesperrt
+  const fremd = fremderBezug((await readText($, file)) ?? '', file)
+  return fremd === undefined ? undefined : unchecked(what, t('Pfad zeigt aus dem Projekt hinaus: ', 'a path points outside the project: ') + daten(fremd, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)'))
 }
 
 // JSON-Dateien, deren Programme Kommentare und ein Komma am Ende erlauben (JSONC). Strenges JSON würde dort
@@ -524,21 +783,44 @@ const outText = (s: string, n = 140): string => (s.trim().length > 0 ? daten(s, 
 // Nichts gefunden, aber die Ausgabe wurde gekappt: dann ist nicht alles gelesen, also nicht geprüft.
 const TRUNCATED = (): string => t('Ausgabe des Prüfers zu groß (über 4 MiB), nicht alles gelesen', 'checker output too large (over 4 MiB), not fully read')
 
-// Compiler-Zeile: Datei(Zeile,Spalte): error CODE: Text   (MSBuild/Roslyn und cl.exe)
-const POS = /^(.+?)\((\d+)(?:,(\d+))?(?:,\d+,\d+)?\):\s*(?:fatal\s+)?error\s+([A-Za-z]+\d+):\s*(.*?)(?:\s+\[[^\]]+\])?\s*$/
+// Compiler-Zeile: Datei(Zeile,Spalte): error CODE: Text [Projekt]   (MSBuild/Roslyn und cl.exe)
+// Sicherheitsscan 04.12.2026 (F38): vorher ein einziges Muster mit "(.*?)(?:\s+\[[^\]]+\])?\s*$" - auf einem langen #error-Text mit
+// vielen "[" quadratisch. Jetzt sucht ein kurzes Muster nur den Kopf "(Zeile,Spalte): error CODE:", der Rest wird von Hand zerlegt.
+const POS_KOPF = /\((\d+)(?:,(\d+))?(?:,\d+,\d+)?\):[ \t]*(?:fatal[ \t]+)?error[ \t]+([A-Za-z]+\d+):/g
+const POS_WARN_KOPF = /\((\d+)(?:,(\d+))?(?:,\d+,\d+)?\):[ \t]*warning[ \t]+([A-Za-z]+\d+):/g
+
+// Zerlegt eine Zeile in [Datei, Zeile, Spalte, Code, Text] wie früher die Gruppen 1-5; undefined: keine Compiler-Zeile.
+export function compilerZeile(zeile: string, level: 'error' | 'warning'): [string, string, string | undefined, string, string] | undefined {
+  const kopf = level === 'warning' ? POS_WARN_KOPF : POS_KOPF
+  kopf.lastIndex = 0
+  for (let m = kopf.exec(zeile); m !== null; m = kopf.exec(zeile)) {
+    // Die Datei ist der Text davor (mindestens ein Zeichen); wie früher zählt der erste passende Kopf.
+    if (m.index === 0) continue
+    return [zeile.slice(0, m.index), m[1], m[2], m[3], ohneProjekt(zeile.slice(m.index + m[0].length))]
+  }
+  return undefined
+}
+
+// Am Ende "[Projekt]" mit Leerraum davor und ohne "]" darin weglassen (MSBuild hängt das Projekt an), dann trimmen. Von Hand statt
+// /\s*\[[^\]]+\]\s*$/ (F38: viele "[" ohne "]" liefen je "[" bis zum Ende).
+function ohneProjekt(s: string): string {
+  const rest = s.trimEnd()
+  const auf = rest.lastIndexOf('[')
+  if (rest.endsWith(']') && auf > 0 && auf < rest.length - 2 && /\s/.test(rest[auf - 1]) && !rest.slice(auf + 1, -1).includes(']')) return rest.slice(0, auf).trim()
+  return rest.trim()
+}
 
 // relativeTo: Ordner, in dem das Programm lief. Nennt es eine Datei ohne Laufwerk (".\kopf.h", "kaputt.cpp"), wird daraus der volle Pfad.
-const POS_WARN = /^(.+?)\((\d+)(?:,(\d+))?(?:,\d+,\d+)?\):\s*warning\s+([A-Za-z]+\d+):\s*(.*?)(?:\s+\[[^\]]+\])?\s*$/
-
 function parseCompiler(text: string, relativeTo?: string, level: 'error' | 'warning' = 'error'): Finding[] {
   const out: Finding[] = []
   const seen = new Set<string>()
   for (const raw of text.split(/\r?\n/)) {
-    const m = (level === 'warning' ? POS_WARN : POS).exec(raw.trim())
-    if (!m) continue
-    const isAbsolute = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(m[1])
-    const path = relativeTo !== undefined && !isAbsolute ? `${relativeTo}\\${m[1].replace(/^\.[\\/]/, '')}` : m[1]
-    const f: Finding = { file: path, line: Number(m[2]), col: m[3] ? Number(m[3]) : 0, code: m[4], text: m[5] }
+    const z = compilerZeile(raw.trim(), level)
+    if (!z) continue
+    const [datei, zeile, spalte, code, meldung] = z
+    const isAbsolute = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(datei)
+    const path = relativeTo !== undefined && !isAbsolute ? `${relativeTo}\\${datei.replace(/^\.[\\/]/, '')}` : datei
+    const f: Finding = { file: path, line: Number(zeile), col: spalte ? Number(spalte) : 0, code, text: meldung }
     const key = `${f.file}|${f.line}|${f.col}|${f.code}`
     if (!seen.has(key)) {
       seen.add(key)
@@ -1391,11 +1673,18 @@ const PS7_ONLY = /^(\?\?|\?\.|\?\s|&&|\|\|)/
 // liefe so eine DLL oder ein Modul des Projekts. Dann weder Parser noch PSScriptAnalyzer.
 // Gegenprüfung 04.12.2026: auch hinter einem Blockkommentar auf derselben Zeile (<# x #> using assembly ...), und eine nicht
 // lesbare Datei gilt als ladend (im Zweifel sperren). In einem Zeilenkommentar (# using ...) lädt nichts.
-const PS_LAEDT = /(?:^|#>)\s*using\s+(?:assembly|module)\b/im
+// Sicherheitsscan 04.12.2026, F1: PowerShell überspringt zwischen den Wörtern auch Blockkommentare (using <##> assembly) und
+// Zeilenfortsetzungen (using `<Zeilenende> module), und nach ";" darf eine weitere using-Anweisung folgen. Entscheid 04.12.2026:
+// gesperrt ist jede Datei, in der "using" steht und danach irgendwo "assembly" oder "module" (Gross/Klein egal). Die Gegenprüfung
+// (G1/G2) zeigte, dass eine Kommentar-Bereinigung mit Regex sich umgehen liess ("# <#" vor der Zeile) und quadratisch lief.
+function psUsingLaedt(text: string): boolean {
+  const u = /\busing\b/i.exec(text)
+  return u !== null && /\b(?:assembly|module)\b/i.test(text.slice(u.index + u[0].length))
+}
 async function psLaedtFremdes($: any, file: string): Promise<boolean> {
   if (await isTrusted($, file)) return false
   const text = await readText($, file)
-  return text === undefined || PS_LAEDT.test(text)
+  return text === undefined || psUsingLaedt(text)
 }
 const PS_NICHT_LADEN = (): string =>
   t(
@@ -1446,10 +1735,17 @@ async function checkPowerShell($: any, file: string): Promise<Outcome> {
 // als Grenze beim ✔); sonst Fehler und Vorschläge.
 type ZLauf = ZErgebnis | undefined | null
 
+// Ein Wort, das mit zwei Schrägstrichen beginnt, \ und / gemischt (Netzwerkpfad als Befehl oder Argument; Windows behandelt \ und /
+// gleich, Gegenprüfung G13: "\/srv" und "/\srv").
+export const PS_UNC_NAME = /(?:^|[\s;|&({=,'"`])[\\/]{2}[^\s\\/]/m
+
 async function psaLauf($: any, file: string): Promise<ZLauf> {
   const dll = await toolPath($, 'psscriptanalyzer')
   if (!dll) return null
   if (await psLaedtFremdes($, file)) return undefined
+  // F20 (Sicherheitsscan 04.12.2026): PSScriptAnalyzer löst Befehlsnamen mit Get-Command auf; ein Name wie \\rechner\freigabe\x.ps1
+  // öffnet dabei eine Netzwerkverbindung. Ausserhalb freigegebener Ordner läuft PSA dann nicht (offen als "lief nicht durch").
+  if (!(await isTrusted($, file)) && PS_UNC_NAME.test((await readText($, file)) ?? '')) return undefined
   // Immer Windows PowerShell 5.1: dafür sind die behaltenen DLLs (die Teile für PowerShell 7 lädt die Mod nicht).
   // Arbeitsordner der Mod, nie der Ordner des Projekts (F1: dort läge eine fremde PSScriptAnalyzerSettings.psd1).
   const r = await sh($, ['powershell', '-NoProfile', '-NonInteractive', '-Command', PSA_SNIPPET], {
@@ -1688,7 +1984,7 @@ function protokollText(stand: ProtoStand, zeit: string): string {
       ),
     )
     for (const x of liste.sort((a, b) => a.file.localeCompare(b.file) || a.e.line - b.e.line)) {
-      zeilen.push(`${daten(x.file, 260)} ${t('Zeile', 'line')} ${x.e.line} [${x.e.schwer ? t('FEHLER', 'ERROR') : t('HINWEIS', 'HINT')}] ${x.e.text}`)
+      zeilen.push(`${daten(x.file, 260)} ${t('Zeile', 'line')} ${x.e.line} [${x.e.schwer ? t('FEHLER', 'ERROR') : t('HINWEIS', 'HINT')}] ${clip(x.e.text, 300)}`) // F27: gekürzt, ohne Steuerzeichen
     }
     zeilen.push('')
   }
@@ -2437,9 +2733,9 @@ async function looseRun($: any, files: string[], base: string, settings: LooseSe
     // Jeder Fehler, der nicht vom C#-Übersetzer kommt (Wiederherstellen, Zielplattform nicht installiert, MSBuild), heisst: nicht geprüft.
     if (!/^CS\d+$/.test(code)) {
       const d = /error\s+([A-Z]+\d+):\s*(.*)/.exec(raw)
-      return { ok: false, reason: daten(`${d?.[1] ?? code} ${(d?.[2] ?? '').replace(/\s*\[[^\]]+\]\s*$/, '')}`, 160) }
+      return { ok: false, reason: daten(`${d?.[1] ?? code} ${ohneProjekt(d?.[2] ?? '')}`, 160) }
     }
-    if (code !== 'CS5001' && !POS.test(raw.trim())) unplaced.push(code)
+    if (code !== 'CS5001' && compilerZeile(raw.trim(), 'error') === undefined) unplaced.push(code)
   }
   const noMain = /\berror\s+CS5001\b/.test(text)
   const geladen = await analysatorenGeladen($)
@@ -2874,6 +3170,14 @@ async function checkUnityCs($: any, file: string, memo?: Map<string, Promise<Uni
   if (!scripts) return unchecked(what, t(`mehr als ${UNITY_MAX_FILES} Skripte unter Assets`, `more than ${UNITY_MAX_FILES} scripts under Assets`))
   // Die geprüfte Datei gehört immer dazu, auch wenn das Auflisten sie (noch) nicht zeigte.
   if (!scripts.some(s => same(s, file))) scripts.push(file)
+  // Sicherheitsscan 04.12.2026, F4: csc liest alle Skripte des Projekts; ein AssemblyKeyFile mit UNC-Pfad in irgendeinem davon
+  // meldete Windows dort mit NTLM an. Ausserhalb freigegebener Ordner darum jedes Skript wie bei C# einzeln sperren.
+  if (!(await isTrusted($, root))) {
+    for (const s of scripts) {
+      const gesperrt = await fremdSperre($, s, what)
+      if (gesperrt) return same(s, file) ? gesperrt : unchecked(what, t('anderes Skript des Projekts: ', 'another script of the project: ') + daten(s.slice(root.length + 1), 120) + ' – ' + (gesperrt.status === 'ungeprueft' ? gesperrt.reason : ''))
+    }
+  }
   const runtime = scripts.filter(s => !isUnityEditorScript(root, s))
   const editorFiles = scripts.filter(s => isUnityEditorScript(root, s))
   const netstandard = /\\ref\\([^\\]+)\\netstandard\.dll$/i.exec(refs[0])?.[1] ?? '2.1.0'
@@ -3264,6 +3568,9 @@ const EXTERNAL: Partial<Record<Kind, ExternalCheck>> = {
     okText: /Syntax OK/,
     errors: (out, file) => rubyErrors(out, file),
     missing: ['Ruby fehlt – laden mit /waechter-werkzeuge install ruby', 'Ruby is missing – install with /waechter-werkzeuge install ruby'],
+    // Sicherheitsscan 04.12.2026, F20: ruby beachtet Schalter aus der #!-Zeile der Datei (-C \\server, -r). Wie Perl nur in
+    // freigegebenen Ordnern.
+    runsCode: true,
   },
   go: {
     what: 'Go (gofmt -e)',
@@ -3307,6 +3614,8 @@ async function checkTypeScript($: any, file: string, jsOnly = false): Promise<Ou
   const node = await findTool($, 'node', 'node', EXTERNAL.js?.places)
   const tsc = await toolPath($, 'typescript')
   if (!node || !tsc) return unchecked(what, t('TypeScript fehlt – laden mit /waechter-werkzeuge install typescript', 'TypeScript is missing – install with /waechter-werkzeuge install typescript'))
+  const gesperrt = await bezugSperre($, file, what)
+  if (gesperrt) return gesperrt
   const moduleKind = /\.mts$/i.test(file) ? 'esnext' : 'preserve'
   const base = [node, tsc, '--noEmit', '--noResolve', '--skipLibCheck', '--pretty', 'false', '--allowJs', '--checkJs', 'false', '--jsx', 'preserve', '--target', 'esnext', '--module', moduleKind]
   const strict = jsOnly ? [] : ['--noUnusedLocals', '--noUnusedParameters', '--allowUnreachableCode', 'false']
@@ -3691,6 +4000,8 @@ async function checkRust($: any, file: string): Promise<Outcome> {
   const what = t('Rust (rustc, nur Schreibweise)', 'Rust (rustc, syntax only)')
   const rustc = await toolPath($, 'rust')
   if (!rustc) return unchecked(what, t('Rust fehlt – laden mit /waechter-werkzeuge install rust', 'Rust is missing – install with /waechter-werkzeuge install rust'))
+  const gesperrt = await bezugSperre($, file, what)
+  if (gesperrt) return gesperrt
   let edition = '2021'
   let fromWorkspace = false
   for (let dir = dirName(file), i = 0; i < 8 && dir.length > 3; i++, dir = dirName(dir)) {
@@ -4072,12 +4383,18 @@ async function checkZig($: any, file: string): Promise<Outcome> {
 // (require) und sind darum Vorschläge. Fehlt luau-analyze, lesen die Sprachpakete (nur als Hinweis).
 async function checkLuau($: any, file: string): Promise<Outcome> {
   const analyze = await findTool($, 'luau-analyze', 'luau', [])
-  if (!analyze) return checkTreeSitter($, file, TS_LANGS.luau)
+  // Sicherheitsscan 04.12.2026, F47: luau-analyze folgt require() und den Namen aus .luaurc auch aus dem Projekt hinaus; das sieht
+  // keine Textprüfung. Ausserhalb freigegebener Ordner darum nur die Sprachpakete (wie ohne luau-analyze).
+  if (!analyze || !(await isTrusted($, file))) return checkTreeSitter($, file, TS_LANGS.luau)
   const what = 'Luau (luau-analyze)'
   const r = await sh($, [analyze, file], { cwd: await workDir($), timeoutMs: 60000 })
   if (!r.ok) return unchecked(what, t('luau-analyze lief nicht: ', 'luau-analyze did not run: ') + r.reason)
   const out = `${r.stdout}\n${r.stderr}`
-  const all = [...out.matchAll(/^(.+?)\((\d+),(\d+)\):\s*(\w+):\s*(.*)$/gm)].map(m => ({ file, line: Number(m[2]), col: Number(m[3]), code: m[4], text: m[5].trim() }))
+  // F46: die Datei der Meldung behalten (relativ zum Arbeitsordner); Meldungen zu anderen Dateien ausserhalb des Projekts ohne Text.
+  const cwd = await workDir($)
+  const ort = (p: string): string => (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(p) ? p : `${cwd}\\${p}`)
+  const roh = [...out.matchAll(/^(.+?)\((\d+),(\d+)\):\s*(\w+):\s*(.*)$/gm)].map(m => ({ file: ort(m[1].trim()), line: Number(m[2]), col: Number(m[3]), code: m[4], text: m[5].trim() }))
+  const all = await blindOutside($, roh, file)
   const errors = all.filter(f => f.code === 'SyntaxError')
   if (errors.length > 0) return verdict(what, uniqueFindings(errors.map(f => ({ ...f, code: '' }))), file)
   if (all.length === 0 && r.exitCode !== 0 && !/^\s*$/.test(out)) return unchecked(what, t(`luau-analyze endete mit Code ${r.exitCode}: `, `luau-analyze exited with code ${r.exitCode}: `) + outText(out))
@@ -4090,6 +4407,8 @@ async function checkSass($: any, file: string): Promise<Outcome> {
   const what = 'SCSS / Sass (Dart Sass)'
   const dart = await toolPath($, 'sass')
   if (!dart) return unchecked(what, t('Sass fehlt – laden mit /waechter-werkzeuge install sass', 'Sass is missing – install with /waechter-werkzeuge install sass'))
+  const gesperrt = await bezugSperre($, file, what)
+  if (gesperrt) return gesperrt
   const snapshot = dart.replace(/dart\.exe$/i, 'sass.snapshot')
   const cwd = await workDir($)
   const r = await sh($, [dart, snapshot, '--no-source-map', '--no-unicode', '--quiet', file, `${await sessionDir($)}\\sass.css`], { cwd, timeoutMs: 60000 })
@@ -4590,11 +4909,71 @@ function conflictMarkers(text: string, file: string): Finding[] {
 const SECURITY_RULES: Partial<Record<Kind, Rule[]>> = { php: PHP_RULES, js: JS_RULES, ts: JS_RULES, html: JS_RULES }
 
 async function readText($: any, file: string): Promise<string | undefined> {
+  let text: string | undefined
   try {
-    return String(await $.fs.read(file))
+    text = String(await $.fs.read(file))
   } catch {
-    return readLargeText($, file)
+    text = await readLargeText($, file)
   }
+  // F25 (Sicherheitsscan 04.12.2026): UTF-16/UTF-32 kamen als Zeichensalat mit Nullbytes an, die Muster fanden darin nichts. Sieht der
+  // Anfang danach aus (Ersatzzeichen statt BOM, oder ein Nullbyte), wird die Datei an ihrer BOM erkannt und selbst entschlüsselt.
+  if (text !== undefined && (text.startsWith('\uFFFD') || text.includes('\u0000'))) {
+    const anders = await breitLesen($, file)
+    if (anders !== undefined) return anders.text
+  }
+  return text
+}
+
+// Liest eine Datei mit UTF-16- oder UTF-32-BOM als Bytes und entschlüsselt sie. undefined: keine solche BOM (dann gilt der normale
+// Text); { text: undefined }: BOM erkannt, aber nicht lesbar oder grösser als ein Lesezugriff - dann "nicht lesbar", also nicht geprüft.
+async function breitLesen($: any, file: string): Promise<{ text: string | undefined } | undefined> {
+  let r: unknown
+  try {
+    r = await $.fs.read(file, { as: 'bytes', offset: 0, length: FS_READ_MAX })
+  } catch {
+    // Nicht lesbar: der Aufrufer behält den normal gelesenen Text; die Prüfungen laufen darauf wie bisher (nichts wird still übergangen).
+    return undefined
+  }
+  const b64 = (r as { base64?: unknown } | null)?.base64
+  if (typeof b64 !== 'string') return undefined
+  const b: Uint8Array = (Uint8Array as any).fromBase64(b64)
+  const art = breitArt(b)
+  if (art === undefined) return undefined
+  if (b.length >= FS_READ_MAX) return { text: undefined }
+  return { text: breitText(b, art) }
+}
+
+type BreitArt = 'utf16le' | 'utf16be' | 'utf32le' | 'utf32be'
+export function breitArt(b: Uint8Array): BreitArt | undefined {
+  const bom = (...k: number[]): boolean => k.every((v, i) => b[i] === v)
+  if (bom(0xff, 0xfe, 0x00, 0x00)) return 'utf32le'
+  if (bom(0x00, 0x00, 0xfe, 0xff)) return 'utf32be'
+  if (bom(0xff, 0xfe)) return 'utf16le'
+  if (bom(0xfe, 0xff)) return 'utf16be'
+  return undefined
+}
+
+// Entschlüsselt ohne BOM; ungültige Zeichen werden U+FFFD (wie TextDecoder), eine angebrochene letzte Einheit fällt weg.
+export function breitText(b: Uint8Array, art: BreitArt): string {
+  const teile: string[] = []
+  let stueck: number[] = []
+  const breit = art.startsWith('utf32') ? 4 : 2
+  for (let i = breit; i + breit <= b.length; i += breit) {
+    let cp: number
+    if (art === 'utf16le') cp = b[i] | (b[i + 1] << 8)
+    else if (art === 'utf16be') cp = (b[i] << 8) | b[i + 1]
+    else if (art === 'utf32le') cp = (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0
+    else cp = ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0
+    if (breit === 4 && (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))) cp = 0xfffd
+    if (cp > 0xffff) stueck.push(0xd800 + ((cp - 0x10000) >> 10), 0xdc00 + ((cp - 0x10000) & 0x3ff))
+    else stueck.push(cp)
+    if (stueck.length >= 8192) {
+      teile.push(String.fromCharCode(...stueck))
+      stueck = []
+    }
+  }
+  teile.push(String.fromCharCode(...stueck))
+  return teile.join('')
 }
 
 // ====================================================================================== Binärdateien
@@ -5407,6 +5786,7 @@ const scannerUmgebung = ($: any, kennung: string): Umgebung => ({
   osv: () => osvOrt($),
   semgrep: () => semgrepOrt($),
   vertraut: p => isTrusted($, p),
+  eintrag: eintragArt($),
 })
 
 async function berichtZeit($: any): Promise<string> {
@@ -5622,7 +6002,8 @@ async function checkOne($: any, file0: string, alt?: string): Promise<string | u
   if (!kinds || SKIP.test(file)) return undefined
   const name = fileName(file)
   // Binärdatei mit der Endung einer Quelltextart: nicht prüfen und keine Zeile in der Seitenleiste; Claude erfährt es trotzdem.
-  if (await isBinary($, file)) {
+  // F24 (Scan 04.12.2026): Text- und Regeldateien nie als Binärdatei überspringen - ihr Nullbyte ist ein roter Fund (textBefunde).
+  if (!kinds.includes('text') && (await isBinary($, file))) {
     return withDataNote([
       t(`Code-Wächter – ${name}: Binärdatei (Nullbytes, keine Textdatei), nicht geprüft.`, `Code Guard – ${name}: binary file (null bytes, not a text file), not checked.`),
     ])
@@ -6511,10 +6892,7 @@ async function scanTarget($: any, target: ScanTarget, deadline: number): Promise
         const roh = await readText($, file)
         if (roh === undefined || !skriptKopf(roh)) continue
       }
-      if (await isBinary($, file)) {
-        binaries.push(file)
-        continue
-      }
+      // F24 (Scan 04.12.2026): kein Überspringen als Binärdatei - ein Nullbyte in einer Text- oder Regeldatei ist ein roter Fund.
       const text = await readText($, file)
       if (text === undefined) {
         skipped.push({ file, reason: t('Datei nicht lesbar', 'file not readable') })

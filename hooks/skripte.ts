@@ -75,9 +75,29 @@ const PS_DATEI = /\.ps(?:1|m1|d1)$/i
 const BAT_DATEI = /\.(?:cmd|bat)$/i
 const SH_DATEI = /\.sh$/i
 
+// Sicherheitsscan 04.12.2026 (F37): die Zeile eines Funds zählte jedes Mal den Text bis zur Stelle (20000 BAT-CALL-Funde: 4,5 s,
+// gemessen 04.12.2026). Jetzt einmal je Text die Zeilenanfänge, dann binäre Suche.
+let zeilenText: string | undefined
+let zeilenAnfaenge: number[] = []
+function zeileBei(text: string, at: number): number {
+  if (zeilenText !== text) {
+    zeilenAnfaenge = [0]
+    for (let k = text.indexOf('\n'); k >= 0; k = text.indexOf('\n', k + 1)) zeilenAnfaenge.push(k + 1)
+    zeilenText = text
+  }
+  let lo = 0
+  let hi = zeilenAnfaenge.length - 1
+  while (lo < hi) {
+    const mitte = (lo + hi + 1) >> 1
+    if ((zeilenAnfaenge[mitte] ?? 0) <= at) lo = mitte
+    else hi = mitte - 1
+  }
+  return lo + 1
+}
+
 function fund(text: string, at: number, code: string, schwer: boolean, de: string, en: string): SFund {
   return {
-    line: text.slice(0, at).split('\n').length,
+    line: zeileBei(text, at),
     col: at - text.lastIndexOf('\n', at - 1),
     code,
     schwer,
@@ -107,7 +127,11 @@ type Fassung = { code: string; nackt: string }
 
 // ====================================================================================== PowerShell
 
-function dqEnde(s: string, von: number): number {
+// Sicherheitsscan 04.12.2026 (F39): "…$("…$(…)…")…" ruft sich gegenseitig auf; ab MAX_PS_TIEFE gilt der Rest als ein Text bis zum
+// Ende (kein Stapelüberlauf mehr bei präparierten Dateien).
+const MAX_PS_TIEFE = 64
+function dqEnde(s: string, von: number, stufe = 0): number {
+  if (stufe > MAX_PS_TIEFE) return s.length
   let k = von
   while (k < s.length) {
     const c = s[k]
@@ -115,7 +139,7 @@ function dqEnde(s: string, von: number): number {
     else if (c === '"') {
       if (s[k + 1] === '"') k += 2
       else return k
-    } else if (c === '$' && s[k + 1] === '(') k = teilEnde(s, k + 2)
+    } else if (c === '$' && s[k + 1] === '(') k = teilEnde(s, k + 2, stufe + 1)
     else k++
   }
   return s.length
@@ -137,7 +161,7 @@ function sqEnde(s: string, von: number): number {
 }
 
 // Ende eines Teilausdrucks $( ... ) in einer Zeichenkette (Stelle nach der schliessenden Klammer).
-function teilEnde(s: string, von: number): number {
+function teilEnde(s: string, von: number, stufe: number): number {
   let tiefe = 1
   let k = von
   while (k < s.length) {
@@ -146,7 +170,7 @@ function teilEnde(s: string, von: number): number {
     else if (c === ')') {
       tiefe--
       if (tiefe === 0) return k + 1
-    } else if (c === '"') k = dqEnde(s, k + 1)
+    } else if (c === '"') k = dqEnde(s, k + 1, stufe + 1)
     else if (c === "'") k = sqEnde(s, k + 1)
     else if (c === '`') k++
     k++
@@ -762,15 +786,24 @@ function batIf(text: string, f: Fassung): SFund[] {
 
 function batCall(text: string, f: Fassung): SFund[] {
   const funde: SFund[] = []
-  for (const m of f.nackt.matchAll(/(?:^|&&|\|\||&|\(|\bdo\b|\belse\b)[ \t]*@?[ \t]*(?=\S)/gim)) {
+  // Sicherheitsscan 04.12.2026 (F37): "[ \t]*@?[ \t]*" hatte zwei Leerraum-Wiederholungen hintereinander; das @ trennt sie jetzt.
+  // Die letzte Zeile, nach der noch etwas läuft, wird einmal gesucht; vorher las jeder Treffer den ganzen Rest der Datei (quadratisch).
+  let letzteSinnvolle = -1
+  for (let start = 0; start <= f.code.length; ) {
+    const ende = f.code.indexOf('\n', start)
+    const z = f.code.slice(start, ende === -1 ? f.code.length : ende).trim()
+    if (z !== '' && !/^:/.test(z) && !/^@?exit\b/i.test(z) && !/^@?goto\s+:?eof\b/i.test(z)) letzteSinnvolle = start
+    if (ende === -1) break
+    start = ende + 1
+  }
+  for (const m of f.nackt.matchAll(/(?:^|&&|\|\||&|\(|\bdo\b|\belse\b)[ \t]*(?:@[ \t]*)?(?=\S)/gim)) {
     const at = (m.index ?? 0) + m[0].length
     const rest = f.code.slice(at, zeilenEnde(f.code, at))
     const a = /^("?)([^\s"&|()<>]*\.(?:bat|cmd))\1(?=[\s&|)]|$)/i.exec(rest)
     if (!a) continue
-    const danach = f.code.slice(zeilenEnde(f.code, at))
-    const uebrig = danach.split('\n').map(z => z.trim()).filter(z => z !== '' && !/^:/.test(z) && !/^@?exit\b/i.test(z) && !/^@?goto\s+:?eof\b/i.test(z))
+    const uebrig = letzteSinnvolle > zeilenEnde(f.code, at)
     const imSatz = /[&|]/.test(f.nackt.slice(at + a[0].length, zeilenEnde(f.nackt, at)))
-    if (uebrig.length === 0 && !imSatz) continue
+    if (!uebrig && !imSatz) continue
     funde.push(fund(text, at, 'BAT-CALL', true,
       `${zitat(a[2] ?? '')} ohne CALL aufgerufen: cmd springt in das andere Skript und kehrt nie zurück, alles danach läuft nicht. CALL ${a[0]} schreiben.`,
       `${zitat(a[2] ?? '')} called without CALL: cmd jumps into the other script and never comes back, nothing after it runs. Write CALL ${a[0]}.`))

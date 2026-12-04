@@ -589,28 +589,44 @@ export async function semgrepPruefen(u: Umgebung, dateien: string[], texte: Map<
     return erg
   }
   const kennung = u.kennung.replace(/[^\w-]/g, '_').slice(0, 64) || 'chat'
-  // Kopien: <Arbeitsordner>\semgrep-<Chat><art>\<Nummer><endung>; gelingt das Schreiben nicht, wird die echte Datei geprüft.
+  // Kopien: <Arbeitsordner>\semgrep-<Chat><art>\<Nummer><endung>. Sicherheitsscan 04.12.2026, F17: Semgrep startet im Ordner des
+  // Ziels git, und git liest dort .git/config (die Befehle nennen kann). Die echte Datei geht darum nur aus einem freigegebenen Ordner
+  // an Semgrep; sonst eine Bytekopie (u.kopieren), und gelingt auch die nicht, bleibt die Datei offen "nicht geprüft".
   const ziel = new Map<string, string>()
   for (const [i, f] of dateien.entries()) {
     const fertig = kopien?.get(f)
-    const text = texte.get(f)
-    if (fertig !== undefined || text === undefined) {
-      ziel.set(f, fertig ?? f)
+    if (fertig !== undefined) {
+      ziel.set(f, fertig)
       continue
     }
+    const text = texte.get(f)
     const kopie = `${arbeit}\\semgrep-${kennung}${art}\\${i}${endung(f)}`
     try {
+      if (text === undefined) throw new Error('kein Text')
       await u.write(kopie, text)
       ziel.set(f, kopie)
+      continue
     } catch {
-      // Kopie nicht anlegbar: die echte Datei geht an Semgrep (langsamer, aber geprüft)
-      ziel.set(f, f)
+      // weiter unten: Bytekopie oder freigegebener Ordner
     }
+    if (u.kopieren) {
+      try {
+        await u.kopieren(f, kopie, 120000)
+        ziel.set(f, kopie)
+        continue
+      } catch {
+        // weiter unten
+      }
+    }
+    // Ein Fehler der Abfrage zählt wie "nicht freigegeben": die Datei bleibt dann offen ungeprüft (sicherer so), nichts geht verloren.
+    if (u.vertraut && (await u.vertraut(f).catch(() => false))) ziel.set(f, f)
+    else luecke([f], t('Semgrep: Kopie nicht möglich, nicht geprüft (Ordner nicht freigegeben)', 'Semgrep: copy not possible, not checked (folder not trusted)'))
   }
   const zielVon = (f: string): string => ziel.get(f) ?? f
+  const pruefbar = dateien.filter(f => ziel.has(f))
   const gruppen: { name: string; sprache?: 'python' | 'typescript'; dateien: string[] }[] = [
-    { name: '', dateien: dateien.filter(f => !UNBEKANNT.some(x => x.re.test(f))) },
-    ...UNBEKANNT.map(x => ({ name: `-${x.sprache}`, sprache: x.sprache, dateien: dateien.filter(f => x.re.test(f)) })),
+    { name: '', dateien: pruefbar.filter(f => !UNBEKANNT.some(x => x.re.test(f))) },
+    ...UNBEKANNT.map(x => ({ name: `-${x.sprache}`, sprache: x.sprache, dateien: pruefbar.filter(f => x.re.test(f)) })),
   ]
   for (const g of gruppen) {
     if (g.dateien.length === 0) continue

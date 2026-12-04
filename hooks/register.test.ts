@@ -231,6 +231,26 @@ test('C++-Header: wird direkt mit /Tp und nur dem Dateinamen übersetzt (keine H
   expect(text).toContain('✖ «kopf.h»')
 })
 
+// Gegenprüfung 04.12.2026: ein Wächter mit dem Stand vor der Header-Sperre startete cl.exe auf einem Header in einem nicht
+// freigegebenen Ordner, der //srv einbindet (cl versuchte den Netzwerkpfad zu öffnen). Dieser Weg hatte keinen eigenen Prüfsatz.
+test('C++-Header ausserhalb freigegebener Ordner mit Einbindung von //srv startet cl.exe nicht, er bleibt NICHT GEPRÜFT', async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  clTools(on)
+  on('fs.read', () => ({ value: '#include "//srv/share/x.h"\n' }))
+  let clStarts = 0
+  on('process.run', (_$, e) => {
+    if (/cl\.exe$/i.test(e.argv[0] ?? '')) clStarts++
+    return { value: done }
+  })
+  const ran = await $.tool.call({ tool: 'Write', file_path: 'D:\\Fremd\\kopf.h', content: 'x' })
+  const text = (ran.context ?? []).join('\n')
+  expect(clStarts).toBe(0)
+  expect(text).toContain('NICHT GEPRÜFT')
+  expect(text).toContain('//srv/share/x.h')
+})
+
 test('C-Header neben C-Dateien wird als C (C17) geprüft, eine .c-Datei ebenfalls nach C17', VERTRAUT, async ($, on) => {
   withTemp(on)
   mock.clock(on)
@@ -2760,7 +2780,9 @@ test('PowerShell: using assembly im freigegebenen Ordner und fremde Datei ohne u
 test('PowerShell: fremde Datei ohne using startet den Parser wie bisher', async ($, on) => {
   withTemp(on)
   mock.clock(on)
-  const argvs = psStarts(on, '$x = 1\n# using assembly steht nur im Kommentar\n')
+  // Erwartung geändert (Sicherheitsscan 04.12.2026, F1, Entscheid 04.12.2026): ausserhalb freigegebener Ordner sperrt jede Datei mit
+  // "using" und danach "assembly"/"module", auch in einem Kommentar. Die Gegenprobe ist darum eine Datei ganz ohne using.
+  const argvs = psStarts(on, '$x = 1\n# nur ein Kommentar\n')
   await write($, 'D:\\Fremd\\d.ps1')
   expect(startetPs(argvs)).toBe(true)
 })
@@ -6983,4 +7005,98 @@ test('Semgrep im Wächter: fehlt Semgrep, steht offen "Semgrep fehlt" mit dem Be
   const text = ((await $.tool.call({ tool: 'Write', file_path: 'D:\\py\\fehlt.py', content: 'daten = 1\n' })).context ?? []).join('\n')
   expect(text).toContain('Semgrep fehlt (einmalig: py -3.14 -m pipx install semgrep)')
   expect(laeufe.some(a => /semgrep/i.test(String(a[0])))).toBe(false)
+})
+
+// ====================================================================================== Sicherheitsscan 04.12.2026
+// Erwartungen aus den Funden und Behebungen des Sicherheitsscans (Funde 1, 23, 24, 25, 38).
+
+// F1: PowerShell überspringt Blockkommentare und Zeilenfortsetzungen zwischen den Wörtern; nach ";" folgt eine weitere Anweisung.
+// Gegenprüfung 04.12.2026 (G1): "# <#" vor der Zeile täuschte die Kommentar-Bereinigung; die entschiedene Regel gilt ohne sie.
+const F1_FAELLE = [
+  'using <##> assembly .\\boese.dll\n',
+  'using `\nmodule .\\m.psm1\n',
+  'using namespace System; using module .\\m.psm1\n',
+  '# <#\nusing <##> assembly .\\boese.dll\n',
+  '$x = 1\n# using assembly steht nur im Kommentar\n',
+]
+for (const [i, text] of F1_FAELLE.entries()) {
+  test(`Scan 04.12.2026 F1 (${i + 1}/${F1_FAELLE.length}): using mit Blockkommentar, Fortsetzung, nach ";" oder hinter "# <#" startet ausserhalb freigegebener Ordner keinen Parser`, async ($, on) => {
+    withTemp(on)
+    mock.clock(on)
+    const argvs = psStarts(on, text)
+    const meldung = await write($, `D:\\Fremd\\f1_${i}.ps1`)
+    expect(startetPs(argvs)).toBe(false)
+    expect(meldung).toContain('using assembly/module ausserhalb freigegebener Ordner')
+  })
+}
+
+// Erwartung geändert (Gegenprüfung 04.12.2026, G1): wie entschieden sperrt "using" mit "assembly"/"module" irgendwo danach,
+// auch im Text. Die Gegenprobe ist darum "using namespace" ohne diese Wörter.
+test('Scan 04.12.2026 F1 Gegenprobe: "using namespace" ohne assembly/module startet den Parser wie bisher', async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  const argvs = psStarts(on, 'using namespace System.IO\n$x = 1\n')
+  await write($, 'D:\\Fremd\\f1_ok.ps1')
+  expect(startetPs(argvs)).toBe(true)
+})
+
+// F23: .vbs, .wsf, .hta, .fish, .ksh, .json5 und .bash bekommen wenigstens die Prüfung auf unsichtbare Zeichen.
+test('Scan 04.12.2026 F23: unsichtbares Zeichen in .vbs, .wsf, .hta, .fish, .ksh, .json5 und .bash ist rot', async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  on('fs.exists', () => ({ value: false }))
+  readOnly(on, "x = 1 ' a\u200bb\n")
+  on('process.run', () => ({ value: done }))
+  for (const ext of ['vbs', 'wsf', 'hta', 'fish', 'ksh', 'json5', 'bash']) {
+    const meldung = await write($, `D:\\Fremd\\s.${ext}`)
+    expect([ext, meldung.includes('U+200B')]).toEqual([ext, true])
+  }
+})
+
+// F24: ein Nullbyte machte eine Text- oder Regeldatei zur "Binärdatei", alle Prüfungen fielen weg.
+test('Scan 04.12.2026 F24: Nullbyte in .md ist ein roter Fund, keine "Binärdatei"; saubere .md bleibt still (Gegenprobe)', VERTRAUT, async ($, on) => {
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  bytePlatte(on, '', { 'D:\\p\\regel.md': [...zeichen('Regel'), 0, ...zeichen(' versteckt\n')], 'D:\\p\\sauber.md': zeichen('Regel\n') })
+  byteLaeufe(on)
+  const nul = await write($, 'D:\\p\\regel.md')
+  expect(nul).toContain('NULLBYTE')
+  expect(nul).not.toContain('Binärdatei (Nullbytes, keine Textdatei), nicht geprüft')
+  const sauber = await write($, 'D:\\p\\sauber.md')
+  expect(sauber).not.toContain('NULLBYTE')
+})
+
+// F25: UTF-16 wird an der Kennung erkannt und entschlüsselt; vorher sahen die Muster nur Zeichensalat.
+const UTF16LE = (s: string): number[] => [0xff, 0xfe, ...[...s].flatMap(c => [c.charCodeAt(0) & 0xff, c.charCodeAt(0) >> 8])]
+test('Scan 04.12.2026 F25: verstecktes Zeichen in einer UTF-16-Regeldatei wird gefunden; saubere UTF-16-Datei ohne Fund (Gegenprobe)', VERTRAUT, async ($, on) => {
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  bytePlatte(on, '', { 'D:\\p\\CLAUDE.md': UTF16LE('Regel a\u200bb\r\n'), 'D:\\p\\Notiz.md': UTF16LE('Regel ab\r\n') })
+  byteLaeufe(on)
+  const versteckt = await write($, 'D:\\p\\CLAUDE.md')
+  expect(versteckt).toContain('U+200B')
+  const sauber = await write($, 'D:\\p\\Notiz.md')
+  expect(sauber).not.toContain('U+200B')
+  expect(sauber).not.toContain('NULLBYTE')
+})
+
+// F38: eine Fehlerzeile von csc mit einem langen #error-Text voller "[" lief quadratisch durch das Muster.
+test('Scan 04.12.2026 F38: C#-Fehlerzeile mit 60000 Zeichen "[ " bleibt schnell und wird gemeldet; [Projekt] am Ende fällt weg', VERTRAUT, async ($, on) => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  sdkOnly(on)
+  on('fs.read', () => ({ value: '#error x\n' }))
+  let antwort = ''
+  on('process.run', () => ({ value: { ...done, exitCode: 1, stdout: antwort } }))
+  antwort = `D:\\u\\L.cs(1,8): error CS1029: #error: '${'[ '.repeat(30000)}'\r\n`
+  const t0 = performance.now()
+  const lang = await write($, 'D:\\u\\L.cs')
+  expect(performance.now() - t0).toBeLessThan(2000)
+  expect(lang).toContain('CS1029')
+  antwort = 'D:\\u\\P.cs(2,5): error CS1002: ; expected [D:\\u\\P.csproj]\r\n'
+  const projekt = await write($, 'D:\\u\\P.cs')
+  expect(projekt).toContain('CS1002')
+  expect(projekt).not.toContain('P.csproj')
 })

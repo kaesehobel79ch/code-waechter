@@ -216,6 +216,9 @@ function memberSegments(code: string): [number, number][] {
 }
 
 // Eine Bedrohung melden: Zeile im Originaltext; bewusst markierte Zeilen fallen weg.
+// F27 (Sicherheitsscan 04.12.2026): Namen aus der Datei stehen in «» und gekürzt in Meldung und Härtungsprotokoll.
+const kurz = (s: string): string => (s.length > 80 ? `${s.slice(0, 80)}…` : s)
+
 function threat(text: string, file: string, at: number, regel: string, schwer: boolean, de: string, en: string): ThreatFinding | undefined {
   if (marked(text, at, at)) return undefined
   return { file, line: lineAt(text, at), col: 0, code: HARD_CODE, regel, schwer, text: t(`${schwer ? 'Sicherheit' : 'Härtung'} (${regel}): ${de}`, `${schwer ? 'security' : 'hardening'} (${regel}): ${en}`) }
@@ -441,8 +444,8 @@ function csThreats(text: string, code: string, file: string): ThreatFinding[] {
       const satz = cut ? text.slice(cutAt, satzEnde === -1 ? cutAt + 400 : satzEnde) : ''
       if (cut && /…|\.\.\."|"\.\.\./.test(satz)) {
         out.push(threat(text, file, from + (m.index ?? 0) + m[0].length + cut.index, 'R7', false,
-          `«${name}» wird erst geprüft (${m[1]}) und danach gekürzt – das Kürzen kann aus einem harmlosen Wort ein gesperrtes machen oder einen Link bilden. Erst kürzen, dann den fertigen Text prüfen.`,
-          `«${name}» is checked first (${m[1]}) and cut afterwards – cutting can turn a harmless word into a blocked one or form a link. Cut first, then check the final text.`))
+          `«${kurz(name)}» wird erst geprüft («${kurz(m[1] ?? '')}») und danach gekürzt – das Kürzen kann aus einem harmlosen Wort ein gesperrtes machen oder einen Link bilden. Erst kürzen, dann den fertigen Text prüfen.`,
+          `«${kurz(name)}» is checked first («${kurz(m[1] ?? '')}») and cut afterwards – cutting can turn a harmless word into a blocked one or form a link. Cut first, then check the final text.`))
         break
       }
     }

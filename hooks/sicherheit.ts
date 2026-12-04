@@ -71,6 +71,8 @@ export type Umgebung = {
   // Liegt die Datei in einem freigegebenen Ordner (isTrusted in register.tsx)? Ohne dieses Feld gilt keine Datei als freigegeben:
   // Cppcheck und die C/C++-Analyse prüfen dann jede Datei auf Einbindungen nach aussen (einbindungSperre).
   vertraut?: (path: string) => Promise<boolean>
+  // Art eines Ordnereintrags ohne Folgen von Verknüpfungen (Datei/Ordner, fehlt, Verknüpfung). Für die Einbindungskette (F21, G6).
+  eintrag?: EintragArt
 }
 
 // Steht vor dem Lauf in der Berichtsdatei: ist sie danach noch da, hat Gitleaks keinen Bericht geschrieben (nie als "keine Funde").
@@ -122,17 +124,62 @@ export function daten(s: string, n = 160): string {
 // Kommentar zählt mit (sicherer so).
 // Unabhängige Gegenprüfung 04.12.2026: auch #define (#define H "\\srv\a.h", dann #include H) und #pragma (include_alias) zählen,
 // sonst liesse sich die Prüfung über einen Namen umgehen.
-const EINBINDUNG_ZEILE = /#\s*(?:include(?:_next)?|import|embed|r|load|I|define|pragma)\b|__has_(?:embed|include)\b|AssemblyKeyFile|<\s*Import\b/i
-const MASM_EINBINDUNG = /^\s*include(?:lib)?\s+(?:"([^"\n]*)"|<([^<>\n]*)>|([^\s;"<]+))/i
+// Sicherheitsscan 04.12.2026 (F2, F9, F10, F13, F14, F19): Der Präprozessor kennt auch die Digraphen %: und ??= statt #,
+// _Pragma/__pragma(include_alias), __has_include_next, Einbindungen über einen Makronamen (#include Q(...)), Kommentare zwischen
+// # und dem Wort (#/**/include), Fortsetzungen mit Leerzeichen nach dem \ oder einem einzelnen CR, MASM "% include". Geprüft wird
+// darum der Text zweimal: so wie er ist, und ohne Kommentare; eine Einbindung nach aussen in einer der beiden Fassungen sperrt.
+// Unabhängige Gegenprüfung der Korrekturen (04.12.2026, Funde G2-G10): Anweisungen nur am Zeilenanfang (sonst sperrte C#-Code mit
+// "x ??= Load("/daten")"), Pfade nur aus Einbindungen (nicht mehr aus #define und #pragma: "/SUBSYSTEM:WINDOWS" und "x:%d" galten
+// als fremd; ein #define-Name in #include ist ohnehin "berechnet"), include_alias irgendwo in der Datei sperrt, Kommentare werden
+// linear und mit Rücksicht auf Zeichenketten entfernt, die Zeilennummer bleibt die der Originaldatei.
+const RAUTE = String.raw`(?:#|%:|\?\?=)`
+const ANWEISUNG = new RegExp(String.raw`^\s*${RAUTE}\s*(?:include(?:_next)?|import|embed|r|load|I|using)\b`, 'i')
+const EINBINDUNG_SONST = /__has_(?:embed|include(?:_next)?)\b|AssemblyKey(?:File|Name)|<\s*Import\b/i
+// Einbindung, deren Ziel kein "..." oder <...> ist: der Name kommt aus einem Makro und lässt sich nicht prüfen (F2).
+const BERECHNET = new RegExp(String.raw`^\s*${RAUTE}\s*(?:include(?:_next)?|import|embed|using)\b[ \t]*[^\s"<]`, 'i')
+// Kommentar direkt nach dem # (#/**/include): sperrt immer, auch wenn eine Zeichenkette die Kommentarsuche täuschen sollte (G3).
+const RAUTE_KOMMENTAR = new RegExp(String.raw`^\s*${RAUTE}\s*\/[*/]`)
+const RAUTE_ZEILE = new RegExp(String.raw`^\s*${RAUTE}`)
+const NETZ_PFAD = /^\s*[\\/][\\/?]/
+// __has_include(X) mit einem Makronamen statt "..."/<...> prüft einen Pfad, der sich nicht lesen lässt (G2). Auch "(" am
+// Zeilenende: das Argument kommt dann aus der Ersetzung eines Makros (zweite Gegenprüfung).
+const HAS_ARG = /__has_(?:embed|include(?:_next)?)\s*\(\s*(.?)/g
+// __has_include ohne Klammer dahinter (#define F __has_include, dann #if F(...)) oder __has_ als Stück einer Verkettung
+// (C(__has_,include)): der Operator entsteht erst im Präprozessor und wertet dort einen ungeprüften Pfad aus.
+// Erlaubt bleiben die üblichen Abfragen, ob es den Operator gibt: defined(__has_include), #ifdef __has_include.
+const HAS_WORT = /__has_(?:embed|include(?:_next)?)\b/g
+const HAS_ABFRAGE = new RegExp(String.raw`(?:\bdefined\s*\(?\s*|^\s*${RAUTE}\s*(?:ifn?def|undef)\s+)$`)
+function hasUmweg(z: string): boolean {
+  if (/__has_(?!\w)/.test(z)) return true
+  for (const m of z.matchAll(HAS_WORT)) {
+    const nach = z.slice((m.index ?? 0) + m[0].length).trimStart()
+    if (nach.startsWith('(')) continue
+    if (!HAS_ABFRAGE.test(z.slice(Math.max(0, (m.index ?? 0) - 200), m.index))) return true
+  }
+  return false
+}
+// Verkettung (##, auch als %:%: oder ??=??=) in einer Anweisung: so kann ein Wort wie __has_include erst im Präprozessor entstehen.
+const VERKETTUNG = /(?:#|%:|\?\?=)(?:#|%:|\?\?=)/
+// MASM: "% include" setzt Textmakros ein (pfad TEXTEQU <\\srv\a.inc>), das Ziel lässt sich nicht lesen (G9).
+const MASM_PROZENT = /^\s*(?:[\w$?@]+:\s*)?%\s*(?:[\w$?@]+:\s*)?include(?:lib)?\b/i
+const MASM_EINBINDUNG = /^\s*(?:[\w$?@]+:\s*)?include(?:lib)?\s+(?:"([^"\n]*)"|<([^<>\n]*)>|([^\s;"<]+))/i
 // Je Art getrennt gesucht: in <Import Project="..."> darf das Spitzklammer-Paar den Text in "" nicht verschlucken.
 const PFAD_IN_ZEILE = [/"([^"\n]*)"/g, /<([^<>"\n]*)>/g, /'([^'\n]*)'/g]
-// Für Windows sind \ und / gleich: auch /\server und \/server sind UNC-Pfade.
-const FREMDER_PFAD = /^\s*(?:[\\/]{2}|[a-z]:[\\/])/i
+// Für Windows sind \ und / gleich. Fremd ist jeder Pfad, der mit \ oder / beginnt (UNC, \??\UNC\, \\?\, \\.\, Wurzel des Laufwerks)
+// oder ein Laufwerk nennt (C:\x, auch laufwerksrelativ C:x) - F13.
+const FREMDER_PFAD = /^\s*(?:[\\/]|[a-z]:)/i
 
-// Liefert die erste Zeile mit einer solchen Einbindung ("Zeile 3: \\srv\x.h"), sonst undefined. Der Aufrufer setzt den Text in «».
-// Eine Zeile mit \ am Ende geht in der nächsten weiter (Präprozessor): beide werden zusammen geprüft, gemeldet wird die erste.
-export function fremdeEinbindung(text: string): string | undefined {
-  const roh = text.split(/\r?\n/)
+// Zeilenende ohne Leerzeichen und Tabulatoren am Schluss (ohne Regex: linear auch bei langen Leerzeichenfolgen).
+function ohneLeerEnde(z: string): string {
+  let e = z.length
+  while (e > 0 && ' \t\f\v'.includes(z[e - 1] ?? 'x')) e--
+  return z.slice(0, e)
+}
+
+// Zeilen wie der Präprozessor: \r\n, \r und \n beenden eine Zeile; \ (oder ??/) vor dem Zeilenende, auch mit Leerzeichen
+// dazwischen, setzt sie fort (F10). Liefert die zusammengesetzten Zeilen und je die Nummer ihrer ersten Zeile.
+function praeZeilen(text: string): { zeilen: string[]; nummer: number[] } {
+  const roh = text.split(/\r\n|\r|\n/)
   const zeilen: string[] = []
   const nummer: number[] = []
   for (let i = 0; i < roh.length; i++) {
@@ -140,32 +187,250 @@ export function fremdeEinbindung(text: string): string | undefined {
     const start = i
     const teile: string[] = []
     let z = roh[i] ?? ''
-    while (z.endsWith('\\') && i + 1 < roh.length) {
-      teile.push(z.slice(0, -1))
+    for (;;) {
+      const k = ohneLeerEnde(z)
+      const fort = k.endsWith('\\') ? 1 : k.endsWith('??/') ? 3 : 0
+      if (fort === 0 || i + 1 >= roh.length) break
+      teile.push(k.slice(0, -fort))
       z = roh[++i] ?? ''
     }
     teile.push(z)
     zeilen.push(teile.join(''))
     nummer.push(start)
   }
+  return { zeilen, nummer }
+}
+
+type Zeilen = { zeilen: string[]; nummer: number[] }
+
+// Zeilen ohne /* */- und //-Kommentare, wie Übersetzungsphase 3: ein Kommentar wird ein Leerzeichen, auch über Zeilen hinweg (die
+// Zeile läuft dann weiter und behält die Nummer ihres Anfangs). Zeichenketten "..." und Zeichen '...' (bis zum Zeilenende) werden
+// übersprungen, ein /* darin beginnt keinen Kommentar (G3). Ein Durchgang über den Text (G2: vorher Regex mit Rückverfolgung).
+function ohneCKommentare(text: string): Zeilen {
+  const roh = praeZeilen(text)
+  const zeilen: string[] = []
+  const nummer: number[] = []
+  let teile: string[] = []
+  let anfang = 0
+  let imBlock = false
+  for (let i = 0; i < roh.zeilen.length; i++) {
+    const z = roh.zeilen[i] ?? ''
+    if (!imBlock) {
+      teile = []
+      anfang = roh.nummer[i] ?? i
+    }
+    let k = 0
+    let von = 0
+    while (k < z.length) {
+      if (imBlock) {
+        const e = z.indexOf('*/', k)
+        if (e < 0) {
+          k = z.length
+          von = k
+          break
+        }
+        imBlock = false
+        teile.push(' ')
+        k = e + 2
+        von = k
+        continue
+      }
+      const c = z[k]
+      if (c === '/' && z[k + 1] === '*') {
+        teile.push(z.slice(von, k))
+        imBlock = true
+        k += 2
+        continue
+      }
+      if (c === '/' && z[k + 1] === '/') {
+        teile.push(z.slice(von, k))
+        k = z.length
+        von = k
+        break
+      }
+      if (c === '"' || c === "'") {
+        let j = k + 1
+        while (j < z.length && z[j] !== c) j += z[j] === '\\' ? 2 : 1
+        k = Math.min(j + 1, z.length)
+        continue
+      }
+      k++
+    }
+    if (!imBlock) teile.push(z.slice(von))
+    if (!imBlock) {
+      zeilen.push(teile.join(''))
+      nummer.push(anfang)
+    }
+  }
+  if (imBlock) {
+    zeilen.push(teile.join(''))
+    nummer.push(anfang)
+  }
+  return { zeilen, nummer }
+}
+
+function fremdIn({ zeilen, nummer }: Zeilen): string | undefined {
   for (let i = 0; i < zeilen.length; i++) {
     const z = zeilen[i] ?? ''
+    const zeile = `${t('Zeile', 'line')} ${(nummer[i] ?? i) + 1}: `
+    if (BERECHNET.test(z)) return zeile + t('Einbindung über einen Makronamen', 'include through a macro name')
+    if (RAUTE_KOMMENTAR.test(z)) return zeile + t('Kommentar direkt nach # in einer Anweisung', 'comment right after # in a directive')
+    if (MASM_PROZENT.test(z)) return zeile + t('MASM-Einbindung mit % (Textmakro)', 'MASM include with % (text macro)')
+    if (hasUmweg(z)) return zeile + t('__has_include über einen Makronamen', '__has_include through a macro name')
+    const raute = RAUTE_ZEILE.exec(z)
+    if (raute && VERKETTUNG.test(z.slice(raute[0].length))) return zeile + t('Verkettung (##) in einer Anweisung', 'token pasting (##) in a directive')
     const pfade: string[] = []
+    for (const m of z.matchAll(HAS_ARG)) {
+      if (m[1] !== '"' && m[1] !== '<') return zeile + t('__has_include über einen Makronamen', '__has_include through a macro name')
+      pfade.push(z.slice((m.index ?? 0) + m[0].length).split(m[1] === '"' ? '"' : '>')[0] ?? '')
+    }
     const masm = MASM_EINBINDUNG.exec(z)
     if (masm) pfade.push(masm[1] ?? masm[2] ?? masm[3] ?? '')
-    if (EINBINDUNG_ZEILE.test(z)) for (const re of PFAD_IN_ZEILE) for (const m of z.matchAll(re)) pfade.push(m[1] ?? '')
+    if (ANWEISUNG.test(z) || EINBINDUNG_SONST.test(z)) for (const re of PFAD_IN_ZEILE) for (const m of z.matchAll(re)) pfade.push(m[1] ?? '')
+    // Übrige Anweisungen (#define, #pragma): nur Netzwerkpfade (\\host, //host, \??\) - "/", "/SUBSYSTEM" und "x:%d" sind dort
+    // gewöhnlicher Text (Gegenprüfung 04.12.2026, G8), ein #define mit \\host bleibt gesperrt wie seit der ersten Gegenprüfung.
+    else if (RAUTE_ZEILE.test(z)) for (const re of PFAD_IN_ZEILE) for (const m of z.matchAll(re)) if (NETZ_PFAD.test(m[1] ?? '')) pfade.push(m[1] ?? '')
     const fremd = pfade.find(p => FREMDER_PFAD.test(p))
-    if (fremd !== undefined) return `${t('Zeile', 'line')} ${(nummer[i] ?? i) + 1}: ${fremd.trim()}`
+    if (fremd !== undefined) return zeile + fremd.trim()
   }
   return undefined
+}
+
+// include_alias (als #pragma, _Pragma oder __pragma, auch über Zeilen und Makros verteilt) lenkt Einbindungen um: in einer nicht
+// freigegebenen Datei sperrt das Wort überall (G7). Liefert die Zeile des ersten Vorkommens.
+function aliasZeile(text: string): number | undefined {
+  const m = /include_alias/i.exec(text)
+  if (m) {
+    let n = 1
+    for (let k = text.indexOf('\n'); k >= 0 && k < m.index; k = text.indexOf('\n', k + 1)) n++
+    return n
+  }
+  const p = praeZeilen(text)
+  const i = p.zeilen.findIndex(z => /include_alias/i.test(z))
+  return i < 0 ? undefined : (p.nummer[i] ?? i) + 1
+}
+
+// Liefert die erste Zeile mit einer solchen Einbindung ("Zeile 3: \\srv\x.h"), sonst undefined. Der Aufrufer setzt den Text in «».
+// Eine Zeile mit \ am Ende geht in der nächsten weiter (Präprozessor): beide werden zusammen geprüft, gemeldet wird die erste.
+export function fremdeEinbindung(text: string): string | undefined {
+  const alias = aliasZeile(text)
+  if (alias !== undefined) return `${t('Zeile', 'line')} ${alias}: include_alias`
+  return fremdIn(praeZeilen(text)) ?? fremdIn(ohneCKommentare(text))
 }
 
 // Nullbytes im gelesenen Text (z. B. UTF-16 ohne Umwandlung): die Einbindungen lassen sich dann nicht sicher erkennen.
 const NULLBYTE = String.fromCharCode(0)
 
 // #embed / __has_embed (C23): bindet die Bytes einer beliebigen Datei ein; in Fehlermeldungen könnte deren Inhalt erscheinen (F16).
+// Auch als Digraph (%:embed) und mit Kommentar nach # (F9, F2 vom 04.12.2026).
+const EMBED = new RegExp(String.raw`${RAUTE}\s*embed\b|__has_embed\b`)
 export function hatEmbed(text: string): boolean {
-  return /#\s*embed\b|__has_embed\b/.test(text)
+  return EMBED.test(text) || EMBED.test(ohneCKommentare(text).zeilen.join('\n'))
+}
+
+// Einbindungen einer Datei für die Kette (F3/F21): "..." (eckig false) und <...> (eckig true), auch MASM.
+const EIGENE_EINBINDUNG = new RegExp(String.raw`^\s*${RAUTE}\s*(?:include(?:_next)?|import)\s*(?:"([^"\n]+)"|<([^<>\n]+)>)`, 'i')
+type Einbindung = { pfad: string; eckig: boolean }
+function eigeneEinbindungen(text: string): Einbindung[] {
+  const aus: Einbindung[] = []
+  for (const fassung of [praeZeilen(text), ohneCKommentare(text)]) {
+    for (const z of fassung.zeilen) {
+      const c = EIGENE_EINBINDUNG.exec(z)
+      const m = c ? undefined : MASM_EINBINDUNG.exec(z)
+      const e: Einbindung | undefined = c
+        ? { pfad: c[1] ?? c[2] ?? '', eckig: c[1] === undefined }
+        : m ? { pfad: m[1] ?? m[2] ?? m[3] ?? '', eckig: false } : undefined
+      if (e && e.pfad !== '' && !aus.some(x => x.pfad === e.pfad && x.eckig === e.eckig)) aus.push(e)
+    }
+  }
+  return aus
+}
+
+const ordnerVon = (p: string): string => p.replace(/[\\/][^\\/]*$/, '')
+function verbunden(dir: string, rel: string): string {
+  const teile: string[] = []
+  for (const s of `${dir}\\${rel}`.replace(/\//g, '\\').split('\\')) {
+    if (s === '.') continue
+    if (s === '..' && teile.length > 1) teile.pop()
+    else if (s !== '..') teile.push(s)
+  }
+  return teile.join('\\')
+}
+// Art eines Ordnereintrags, ohne einer Verknüpfung zu folgen: 'ok' (Datei oder Ordner), 'fehlt', 'link' (Symlink, Junction oder
+// sonst nicht gewöhnlich). Die Mod fragt dafür die Ordnerliste ab (register.tsx, eintragArt).
+export type EintragArt = (dir: string, name: string) => Promise<'ok' | 'fehlt' | 'link'>
+
+// Weg vom gemeinsamen Ordner von basis und ziel bis zum ziel, Stufe für Stufe, ohne einer Verknüpfung zu folgen (G6: vorher wurde
+// die Datei zuerst gelesen - über eine Verknüpfung auf \\server meldete sich so der Wächter selbst dort an).
+async function wegPruefen(basis: string, ziel: string, art: EintragArt): Promise<'ok' | 'fehlt' | 'link'> {
+  const b = basis.split('\\')
+  const z = ziel.split('\\')
+  let gemeinsam = 0
+  while (gemeinsam < b.length && gemeinsam < z.length - 1 && (b[gemeinsam] ?? '').toLowerCase() === (z[gemeinsam] ?? '').toLowerCase()) gemeinsam++
+  if (gemeinsam === 0) return 'link' // anderes Laufwerk: ein relativer Pfad kommt dort nicht hin, im Zweifel sperren
+  let dir = z.slice(0, gemeinsam).join('\\')
+  for (let k = gemeinsam; k < z.length; k++) {
+    const e = await art(dir.endsWith(':') ? `${dir}\\` : dir, z[k] ?? '')
+    if (e !== 'ok') return e
+    dir = `${dir}\\${z[k]}`
+  }
+  return 'ok'
+}
+
+// Sicherheitsscan 04.12.2026, F3 und F21: Der Übersetzer öffnet auch die Einbindungen der eingebundenen Projektdateien, und ein
+// relativer Pfad kann über eine Verknüpfung (Symlink, Junction) auf \\server zeigen. Darum folgt die Prüfung den Einbindungen
+// (höchstens 300 Dateien): jede erreichte Datei muss selbst ohne Einbindung nach aussen sein, und kein Teil ihres Wegs darf eine
+// Verknüpfung sein. Gesucht wird wie cl.exe (G5, Microsoft Learn "#include directive"): "..." im Ordner der einbindenden Datei,
+// dann in den Ordnern aller Dateien, die sie eingebunden haben, dann im Ordner der geprüften Datei (/I.); <...> nur dort. Jeder
+// vorhandene Kandidat wird geprüft, nicht nur der erste. Eine nicht vorhandene Datei öffnet auch der Übersetzer nicht; eine
+// vorhandene, die sich nicht lesen lässt, sperrt. art fehlt (Tests): nur der Text zählt.
+export async function einbindungKette(
+  file: string,
+  text: string,
+  lesen: (p: string) => Promise<string | undefined>,
+  art?: EintragArt,
+): Promise<string | undefined> {
+  const oben = ordnerVon(file)
+  const gesehen = new Set<string>([file.toLowerCase()])
+  const offen: { datei: string; text: string; vorfahren: string[] }[] = [{ datei: file, text, vorfahren: [] }]
+  while (offen.length > 0) {
+    const { datei, text: inhalt, vorfahren } = offen.shift() as { datei: string; text: string; vorfahren: string[] }
+    const dir = ordnerVon(datei)
+    for (const { pfad: rel, eckig } of eigeneEinbindungen(inhalt)) {
+      if (FREMDER_PFAD.test(rel)) continue // meldet schon einbindungGrund
+      // Ein ":" mitten im Namen nennt einen Datenstrom (a.h::$DATA öffnet a.h): so steht die Datei nicht in der Ordnerliste und
+      // bliebe ungeprüft (zweite Gegenprüfung 04.12.2026). Im Zweifel sperren.
+      if (rel.includes(':')) return t('Einbindung mit «:» im Namen (Datenstrom): ', 'include with ":" in the name (data stream): ') + daten(rel, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)')
+      const ordner = eckig ? [oben] : [dir, ...[...vorfahren].reverse(), oben]
+      for (const kandidat of new Set(ordner.map(o => o.toLowerCase()))) {
+        const ziel = verbunden(ordner.find(o => o.toLowerCase() === kandidat) ?? kandidat, rel)
+        if (gesehen.has(ziel.toLowerCase())) continue
+        gesehen.add(ziel.toLowerCase())
+        if (gesehen.size > 300) return t('mehr als 300 eingebundene Projektdateien: Einbindungen nicht vollständig prüfbar (Ordner nicht freigegeben)', 'more than 300 included project files: includes cannot be checked completely (folder not trusted)')
+        if (art) {
+          const weg = await wegPruefen(oben, ziel, art)
+          if (weg === 'fehlt') continue
+          if (weg === 'link') return t('Einbindung führt über eine Verknüpfung: ', 'an include goes through a link: ') + daten(rel, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)')
+        }
+        const t2 = await lesen(ziel)
+        if (t2 === undefined) {
+          if (art) return t('eingebundene Datei nicht lesbar: ', 'included file not readable: ') + daten(rel, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)')
+          continue
+        }
+        const grund = einbindungGrund(t2)
+        if (grund !== undefined) return t('in der eingebundenen Datei ', 'in the included file ') + daten(rel, 120) + ': ' + grund
+        offen.push({ datei: ziel, text: t2, vorfahren: [...vorfahren, dir] })
+      }
+    }
+  }
+  return undefined
+}
+
+function ohneNamensEscapes(text: string): string {
+  return text.replace(/\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})/g, (_m, a: string | undefined, b: string | undefined) => {
+    const cp = Number.parseInt(a ?? b ?? '', 16)
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+  })
 }
 
 // Warum eine Datei ausserhalb freigegebener Ordner nicht an ein Werkzeug darf, das Einbindungen folgt, sonst undefined. Gemeinsam
@@ -177,7 +442,9 @@ export function einbindungGrund(text: string): string | undefined {
   if (fremd !== undefined) return t('Einbindung zeigt aus dem Projekt hinaus: ', 'an include points outside the project: ') + daten(fremd, 120) + t(' (Ordner nicht freigegeben)', ' (folder not trusted)')
   if (hatEmbed(text)) return t('#embed ausserhalb freigegebener Ordner: der Inhalt fremder Dateien könnte in den Meldungen stehen', '#embed outside trusted folders: the content of other files could appear in the messages')
   // F6: der Übersetzer öffnet die Schlüsseldatei bzw. den Schlüsselspeicher, auch über einen relativen Pfad aus dem Ordner hinaus.
-  if (/\bAssemblyKey(?:File|Name)\b/.test(text)) return t('Signaturschlüssel (AssemblyKeyFile/AssemblyKeyName) ausserhalb freigegebener Ordner', 'signing key (AssemblyKeyFile/AssemblyKeyName) outside trusted folders')
+  // Sicherheitsscan 04.12.2026, F15: auch klein geschrieben (VB) und als ...Attribute.
+  // G10: C# erlaubt \uXXXX und \UXXXXXXXX in Namen (AssemblyKeyFile); darum auch auf der entschlüsselten Fassung.
+  if (/AssemblyKey(?:File|Name)/i.test(text) || /AssemblyKey(?:File|Name)/i.test(ohneNamensEscapes(text))) return t('Signaturschlüssel (AssemblyKeyFile/AssemblyKeyName) ausserhalb freigegebener Ordner', 'signing key (AssemblyKeyFile/AssemblyKeyName) outside trusted folders')
   return undefined
 }
 
@@ -191,7 +458,7 @@ export async function einbindungSperre(u: Umgebung, file: string, text?: string)
   const frei = u.vertraut ? await u.vertraut(file).catch(() => false) : false
   if (frei) return undefined
   if (inhalt === undefined) return t('Datei nicht lesbar', 'file not readable')
-  return einbindungGrund(inhalt)
+  return einbindungGrund(inhalt) ?? (await einbindungKette(file, inhalt, u.read, u.eintrag))
 }
 
 // ---- DevSkim: Ausgabe mit -f text -o "%L|%C|%S|%R|%N" (Zeile|Spalte|Schwere|Regel|Name), gemessen an 1.0.90. Die Spalte ist
@@ -420,7 +687,25 @@ export function ausdruckAb(code: string, von: number): string {
   return code.slice(von)
 }
 
-export const zeileVon = (text: string, at: number): number => text.slice(0, at).split('\n').length
+// Sicherheitsscan 04.12.2026 (F35): Zeilenanfänge je Text einmal berechnet, dann binär gesucht; vorher zählte jeder Fund den ganzen
+// Text bis zur Stelle (viele Funde = quadratisch).
+let zeilenCache: { text: string; starts: number[] } | undefined
+export const zeileVon = (text: string, at: number): number => {
+  if (zeilenCache?.text !== text) {
+    const starts = [0]
+    for (let k = text.indexOf('\n'); k !== -1; k = text.indexOf('\n', k + 1)) starts.push(k + 1)
+    zeilenCache = { text, starts }
+  }
+  const starts = zeilenCache.starts
+  let lo = 0
+  let hi = starts.length - 1
+  while (lo < hi) {
+    const mitte = (lo + hi + 1) >> 1
+    if (starts[mitte] <= at) lo = mitte
+    else hi = mitte - 1
+  }
+  return lo + 1
+}
 
 // ---- C#: Programmstart mit Text von aussen (27.11.2026, Crashtest Lücke L2). Rot, wenn Programm oder Argumente zusammengesetzt
 // sind (+, $"...", string.Format/Concat/Join) oder ein Text-Parameter der Methode direkt hineingeht; fester Text bleibt ein Hinweis.
@@ -429,7 +714,9 @@ export const zeileVon = (text: string, at: number): number => text.slice(0, at).
 const PS_AUFRUF = /\bProcess\s*\.\s*Start\s*\(|\bnew\s+(?:System\s*\.\s*Diagnostics\s*\.\s*)?ProcessStartInfo\s*(?=[({])/g
 const ZUSAMMENGESETZT = /\+|\$\s*@?"|@\$"|\b[Ss]tring\s*\.\s*(?:Format|Concat|Join)\s*\(/
 const CS_KEIN_NAME = new Set(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'return', 'new', 'fixed', 'when', 'nameof', 'typeof', 'sizeof', 'default', 'checked', 'unchecked', 'else', 'await', 'throw', 'yield', 'in', 'is', 'as'])
-const CS_METHODE = /([\w<>[\],.?]+)\s+(\w+)\s*(?:<[^<>()]*>)?\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:where\b[^{;]*)?(?:\{|=>)/g
+// Sicherheitsscan 04.12.2026 (F36): (?<!…) am Anfang - jede Folge von Typzeichen wird nur ab ihrem Anfang versucht (vorher ab jedem
+// Zeichen: eine lange Folge ohne Leerzeichen = quadratisch).
+const CS_METHODE = /(?<![\w<>[\],.?])([\w<>[\],.?]+)\s+(\w+)\s*(?:<[^<>()]*>\s*)?\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:where\b[^{;]*)?(?:\{|=>)/g
 const CS_PARAM = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:this|ref|in|out|params|scoped)\s+)*([\w<>[\],.?]+)\s+(\w+)\s*(?:=[\s\S]*)?$/
 const CS_TEXT_TYP = /^(?:string|String|System\.String)\??$/
 
@@ -789,25 +1076,42 @@ function cBereinigt(text: string): string {
   return o.join('')
 }
 
-export function cArgumente(code: string, offen: number): string[] {
-  const teile: string[] = []
-  let tiefe = 0
-  let start = offen + 1
-  for (let k = offen; k < code.length; k++) {
+// Sicherheitsscan 04.12.2026 (F36): Kommas, Ende und ";" jeder Klammer in EINEM Durchgang je Text (gemerkt); vorher lief jeder Aufruf
+// bis zu seiner schliessenden Klammer, verschachtelte Aufrufe f(f(f(…))) wurden so quadratisch. Gleiche Regeln wie vorher: alle
+// Klammerarten zählen gleich, ein ";" direkt in der Klammer bricht ab (leere Liste).
+type ArgKlammer = { kommas: number[]; ende?: number; semikolon: boolean }
+let argCache: { code: string; info: Map<number, ArgKlammer> } | undefined
+function argKlammern(code: string): Map<number, ArgKlammer> {
+  if (argCache?.code === code) return argCache.info
+  const info = new Map<number, ArgKlammer>()
+  const stapel: ArgKlammer[] = []
+  for (let k = 0; k < code.length; k++) {
     const c = code[k]
-    if (c === '(' || c === '[' || c === '{') tiefe++
-    else if (c === ')' || c === ']' || c === '}') {
-      tiefe--
-      if (tiefe === 0) {
-        teile.push(code.slice(start, k))
-        return teile
-      }
-    } else if (c === ',' && tiefe === 1) {
-      teile.push(code.slice(start, k))
-      start = k + 1
-    } else if (c === ';' && tiefe <= 1) break
+    if (c === '(' || c === '[' || c === '{') {
+      const neu: ArgKlammer = { kommas: [], semikolon: false }
+      info.set(k, neu)
+      stapel.push(neu)
+    } else if (c === ')' || c === ']' || c === '}') {
+      const zu = stapel.pop()
+      if (zu) zu.ende = k
+    } else if (c === ',' && stapel.length > 0) stapel[stapel.length - 1].kommas.push(k)
+    else if (c === ';' && stapel.length > 0 && stapel[stapel.length - 1].ende === undefined) stapel[stapel.length - 1].semikolon = true
   }
-  return []
+  argCache = { code, info }
+  return info
+}
+
+export function cArgumente(code: string, offen: number): string[] {
+  const k = argKlammern(code).get(offen)
+  if (!k || k.semikolon || k.ende === undefined) return []
+  const teile: string[] = []
+  let start = offen + 1
+  for (const komma of k.kommas) {
+    teile.push(code.slice(start, komma))
+    start = komma + 1
+  }
+  teile.push(code.slice(start, k.ende))
+  return teile
 }
 
 export function cMuster(text: string): SFund[] {
@@ -958,6 +1262,36 @@ const JS_SQL = /\bSELECT\b[\s\S]*\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\b[\s\S]*\bS
 const JS_FS_AUFRUF = /\b(?:fs|fsp|fse|fs\s*\.\s*promises)\s*\.\s*(readFile|readFileSync|createReadStream|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync|createWriteStream)\s*\(/g
 const JS_FS_NAMEN = new Set(['readFile', 'readFileSync', 'createReadStream', 'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'unlink', 'unlinkSync', 'rm', 'rmSync', 'createWriteStream'])
 
+// Ende eines JS-Ausdrucks ab von (rechte Seite einer Zuweisung), auch für js_worker.ts: Zeilenende auf Tiefe 0, ausser die Zeile
+// endet mit einem Operator oder die nächste beginnt mit einem.
+// Sicherheitsscan 04.12.2026 (F36) und Gegenprüfung (G15): das letzte Zeichen davor läuft mit, Leerraum nach dem Zeilenende wird
+// einmal übersprungen (vorher je Zeile rückwärts und vorwärts bis zum nächsten Zeichen: 50000 Leerzeilen nach "a +" 34 s), und ein
+// Ausdruck ist höchstens MAX_AUSDRUCK Zeichen lang (30000 Zeilen "v =" liefen sonst je bis zum Dateiende).
+const MAX_AUSDRUCK = 2000
+export function ausdruckEnde(bare: string, von: number): string {
+  let d = 0
+  let letztes = -1
+  const grenze = Math.min(bare.length, von + MAX_AUSDRUCK)
+  for (let k = von; k < grenze; k++) {
+    const c = bare[k] ?? ''
+    if (c === '(' || c === '[' || c === '{') d++
+    else if (c === ')' || c === ']' || c === '}') {
+      if (d === 0) return bare.slice(von, k)
+      d--
+    } else if (c === ';' && d === 0) return bare.slice(von, k)
+    else if (c === '\n' && d === 0) {
+      let w = k + 1
+      // Auch der Sprung über Leerraum endet an der Grenze (zweite Gegenprüfung: 500 Zuweisungen vor 1 MB Leerzeilen, 8 s).
+      while (w < grenze && /\s/.test(bare[w] ?? '')) w++
+      if (!/[+\-*/=,(?:&|]/.test(letztes >= von ? (bare[letztes] ?? '') : '') && !/[.+?:&|]/.test(bare[w] ?? '')) return bare.slice(von, k)
+      k = w - 1
+      continue
+    }
+    if (!/\s/.test(c)) letztes = k
+  }
+  return bare.slice(von, grenze)
+}
+
 export function jsMuster(text: string, file = ''): SFund[] {
   if (PRUEF_PFAD.test(file)) return []
   const { bare, texte } = jsBereinigt(text)
@@ -969,11 +1303,17 @@ export function jsMuster(text: string, file = ''): SFund[] {
     else if (bare[k] === '}') d = Math.max(0, d - 1)
     tiefe[k + 1] = d
   }
-  const blockEnde = (at: number): number => {
-    const d = tiefe[at] ?? 0
-    for (let k = at; k < bare.length; k++) if ((tiefe[k + 1] ?? 0) < d) return k
-    return bare.length
+  // Gegenprüfung 04.12.2026 (G15): das Blockende einmal rückwärts für alle Stellen ausrechnen. Vorher lief je Zuweisung eine Suche
+  // bis zum Dateiende (30000 Zuweisungen: 2,1 s, gemessen 04.12.2026). zuBei[d]: erste Stelle rechts, an der Tiefe d endet.
+  const endeVon = new Int32Array(bare.length + 1)
+  endeVon[bare.length] = bare.length
+  const zuBei: number[] = []
+  for (let k = bare.length - 1; k >= 0; k--) {
+    const vor = tiefe[k] ?? 0
+    if ((tiefe[k + 1] ?? 0) < vor) zuBei[vor] = k
+    endeVon[k] = zuBei[vor] ?? bare.length
   }
+  const blockEnde = (at: number): number => endeVon[at] ?? bare.length
   type Herkunft = { name: string; von: number; bis: number }
   const verdaechtig: Herkunft[] = []
   const geprueft: Herkunft[] = []
@@ -1009,23 +1349,7 @@ export function jsMuster(text: string, file = ''): SFund[] {
     return false
   }
   // Ende eines Ausdrucks ohne Semikolon: Zeilenende auf Tiefe 0, ausser die Zeile endet mit einem Operator oder die nächste beginnt mit einem.
-  const rechteSeite = (von: number): string => {
-    let d = 0
-    for (let k = von; k < bare.length; k++) {
-      const c = bare[k]
-      if (c === '(' || c === '[' || c === '{') d++
-      else if (c === ')' || c === ']' || c === '}') {
-        if (d === 0) return bare.slice(von, k)
-        d--
-      } else if (c === ';' && d === 0) return bare.slice(von, k)
-      else if (c === '\n' && d === 0) {
-        const vorher = bare.slice(von, k).trimEnd()
-        const nachher = bare.slice(k + 1).trimStart()
-        if (!/[+\-*/=,(?:&|]$/.test(vorher) && !/^[.+?:&|]/.test(nachher)) return bare.slice(von, k)
-      }
-    }
-    return bare.slice(von)
-  }
+  const rechteSeite = (von: number): string => ausdruckEnde(bare, von)
   const funde: SFund[] = []
   const zeilen = new Set<string>()
   const melden = (at: number, code: string, de: string, en: string) => {
@@ -1067,6 +1391,8 @@ export function jsMuster(text: string, file = ''): SFund[] {
   }
   const aufrufe: { at: number; offen: number }[] = [...bare.matchAll(JS_FS_AUFRUF)].map(m => ({ at: m.index ?? 0, offen: (m.index ?? 0) + m[0].length - 1 }))
   for (const name of fsNamen) {
+    // F29 (Sicherheitsscan 04.12.2026): Namen aus der Datei ("x as <beliebig>"); nur einfache Namen gehen in ein Suchmuster.
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue
     for (const m of bare.matchAll(new RegExp(String.raw`(?<![\w$.])${name.replace(/\$/g, '\\$')}\s*\(`, 'g'))) aufrufe.push({ at: m.index ?? 0, offen: (m.index ?? 0) + m[0].length - 1 })
   }
   for (const a of aufrufe) {
@@ -1309,7 +1635,8 @@ export async function scannen(u: Umgebung, file: string, text: string | undefine
       // .h wird als C++ gelesen: in C++-Projekten (Visual Studio, Unreal) sind .h die Regel, als C meldete Cppcheck dort syntaxError.
       const argv = [exe, '--enable=all', '--inconclusive', '--quiet', '--inline-suppr', `--template=${CPPCHECK_TEMPLATE}`,
         ...CPPCHECK_UNTERDRUECKT.map(s => `--suppress=${s}`), ...(/\.(?:h|hpp|hxx)$/i.test(file) ? ['--language=c++'] : []), file]
-      const r = await u.run(argv, { timeoutMs: 120000 })
+      // F22 (Scan 04.12.2026): Cppcheck läuft im eigenen Arbeitsordner, sonst ersetzt eine std.cfg im fremden Projektordner die Standardbibliothek.
+      const r = await u.run(argv, { timeoutMs: 120000, cwd: await u.workDir() })
       if (!r.ok) return void kaputt('Cppcheck', r.reason)
       const c = cppcheckLesen(`${r.stdout}\n${r.stderr}`, file)
       // Bauplan A3: bei einem Fehlcode nur der Code, keine Ausgabe (sie kann Text eingebundener Dateien enthalten).
@@ -1528,7 +1855,15 @@ export async function scannenOrdner(
         dazu(e.funde, eigeneMuster(text, f))
         e.liefen.push(t('Muster', 'patterns'))
       }
-      if (opts.extra) dazu(e.funde, opts.extra(f, text))
+      // F40 (Sicherheitsscan 04.12.2026): jede Datei für sich - bricht eine Regel ab (z. B. Stapelüberlauf auf einer präparierten
+      // Datei), bekommt nur diese Datei eine offene Lücke; vorher brach der ganze /scan ab.
+      if (opts.extra) {
+        try {
+          dazu(e.funde, opts.extra(f, text))
+        } catch (err) {
+          e.luecken.push(t(`Zusatzregeln brachen ab, nicht geprüft: ${rein(meldung(err), 200)}`, `extra rules aborted, not checked: ${rein(meldung(err), 200)}`))
+        }
+      }
       if (scannerFuer(f).cppcheck) {
         const sperre = await einbindungSperre(u, f, text)
         if (sperre !== undefined) cGesperrt.set(f, sperre)
@@ -1699,7 +2034,7 @@ export async function scannenOrdner(
       await u.write(dateiliste, liste.join('\r\n'))
       await u.write(aus, GITLEAKS_VORHER)
       const r = await u.run([exe, '--enable=all', '--inconclusive', '--quiet', '--inline-suppr', `--template=${CPPCHECK_TEMPLATE}`, ...CPPCHECK_UNTERDRUECKT.map(s => `--suppress=${s}`),
-        ...(n === 1 ? ['--language=c++'] : []), `--file-list=${dateiliste}`, `--output-file=${aus}`], { timeoutMs: zeit })
+        ...(n === 1 ? ['--language=c++'] : []), `--file-list=${dateiliste}`, `--output-file=${aus}`], { timeoutMs: zeit, cwd: arbeit })
       const inhalt = r.ok ? await ausgabe(aus) : undefined
       if (!r.ok) {
         kaputt(liste, 'Cppcheck', r.reason)

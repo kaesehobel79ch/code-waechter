@@ -39,7 +39,8 @@ type Bereich = { von: number; bis: number; plus: boolean }
 // (learn.microsoft.com/dotnet/api/microsoft.entityframeworkcore.relationaldatabasefacadeextensions.sqlqueryraw).
 const SQL_WORTE = /\bSELECT\b[\s\S]*\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\b[\s\S]*\bSET\b|\bDELETE\s+FROM\b/i
 const SQL_BEFEHL = /\bnew\s+(?:[\w.]+\.)?(?:Sql|Sqlite|SQLite|OleDb|Odbc|Npgsql|MySql)Command\s*\(|\b(?:Sql|Sqlite|SQLite|OleDb|Odbc|Npgsql|MySql)Command\s+@?\w+\s*=\s*new\s*\(/g
-const SQL_ROH = /\.\s*(?:ExecuteSqlRawAsync|ExecuteSqlRaw|FromSqlRaw|SqlQueryRaw)\s*(?:<[^<>()]*>)?\s*\(/g
+// F31 (Sicherheitsscan 04.12.2026): nur noch EINE Leerraum-Wiederholung vor der Klammer (vorher zwei hintereinander: Rückverfolgung).
+const SQL_ROH = /\.\s*(?:ExecuteSqlRawAsync|ExecuteSqlRaw|FromSqlRaw|SqlQueryRaw)\s*(?:<[^<>()]*>\s*)?\(/g
 const COMMAND_TEXT = /\bCommandText\s*(\+)?=(?![=>])/g
 const ZUSAMMEN_AUFRUF = /\b[Ss]tring\s*\.\s*(?:Format|Concat)\s*\(/
 
@@ -212,11 +213,15 @@ export function csZusatzMuster(text: string, file: string): SFund[] {
     else if (code[k] === '}') d = Math.max(0, d - 1)
     tiefe[k + 1] = d
   }
-  const umschliesst = (d: number, p: number): boolean => {
-    const t0 = tiefe[d] ?? 0
-    for (let k = d; k <= p && k < tiefe.length; k++) if ((tiefe[k] ?? 0) < t0) return false
-    return true
+  // Sicherheitsscan 04.12.2026 (F34): das Ende jedes Blocks (erste Stelle mit kleinerer Tiefe) einmal vorberechnet; vorher lief
+  // jede Abfrage bis zur Stelle p (in einer Schleife über alle Erklärungen und Aufrufe: kubisch).
+  const blockEnde = new Int32Array(tiefe.length).fill(tiefe.length)
+  for (let k = tiefe.length - 1, stapel: number[] = []; k >= 0; k--) {
+    while (stapel.length > 0 && tiefe[stapel[stapel.length - 1]] >= tiefe[k]) stapel.pop()
+    if (stapel.length > 0) blockEnde[k] = stapel[stapel.length - 1]
+    stapel.push(k)
   }
+  const umschliesst = (d: number, p: number): boolean => blockEnde[d] > Math.min(p, tiefe.length - 1)
   const drinnen = (von: number, bis: number): Lit[] => lits.filter(l => l.start >= von && l.ende <= bis)
 
   // Zuweisungen an eine lokale Variable vor der Stelle at (Erklärung mit Startwert, x = ..., x += ...). undefined: keine Erklärung im

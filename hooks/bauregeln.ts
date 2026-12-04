@@ -203,11 +203,19 @@ function msbuild(text: string, file: string): SFund[] {
     const bedingt = [attribut(k, 'Condition') ?? '', k.eltern ? attribut(k.eltern, 'Condition') ?? '' : ''].some(c => c.trim() !== '' && !nurWennLeer.test(c))
     definitionen.set(n, [...(definitionen.get(n) ?? []), { wert: inhalt(code, k).trim(), bedingt }])
   }
+  // Sicherheitsscan 04.12.2026, F8: ohne Merker wuchs die Arbeit mit (Definitionen je Name) hoch Tiefe - eine Projektdatei von 1 KB
+  // fror den Wächter ein. Jedes Paar (Name, Tiefe) wird nur einmal ausgerechnet.
+  const gemerkt = new Map<string, boolean>()
   const sicherGesetzt = (name: string, tiefe = 0): boolean => {
     const n = name.toLowerCase()
     if (ENGINE_GESETZT.has(n) || (mitCommon && COMMON_GESETZT.has(n))) return true
     if (tiefe > 5) return false
-    return (definitionen.get(n) ?? []).some(d => !d.bedingt && wertSicher(d.wert, tiefe + 1))
+    const schluessel = `${n}|${tiefe}`
+    const alt = gemerkt.get(schluessel)
+    if (alt !== undefined) return alt
+    const ja = (definitionen.get(n) ?? []).some(d => !d.bedingt && wertSicher(d.wert, tiefe + 1))
+    gemerkt.set(schluessel, ja)
+    return ja
   }
   const wertSicher = (wert: string, tiefe: number): boolean => {
     if (wert === '') return false

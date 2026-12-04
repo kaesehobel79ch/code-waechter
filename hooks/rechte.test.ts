@@ -123,8 +123,10 @@ test('Textdateien, Prüfdateien und die Markierung bleiben ohne roten Fund', () 
   expect(art('gemini --yolo -p x\n', 'D:\\p\\rechte.test.ts')).toEqual([])
   expect(art('{ "defaultMode": "bypassPermissions" }', 'D:\\p\\Tests\\e.json')).toEqual([])
   expect(art(q, 'D:\\p\\Mod.Probe\\start.cmd')).toEqual([])
-  expect(art('q chat --trust-all-tools # code-waechter:ok SICHERHEIT nur in der Wegwerf-VM\n', 'D:\\p\\vm.sh')).toEqual([])
-  expect(art('q chat --trust-all-tools # code-waechter:ok SICHERHEIT nur in der Wegwerf-VM\nq chat --trust-all-tools\n', 'D:\\p\\vm.sh')).toEqual(['RECHTE-AUS!@2'])
+  // Erwartung geändert: Sicherheitsscan 04.12.2026 (F18), Entscheid 04.12.2026 - die OK-Marke schaltet RECHTE-AUS
+  // nicht mehr stumm (wie bei UNSICHTBAR); vorher erwartet: [] und ['RECHTE-AUS!@2'].
+  expect(art('q chat --trust-all-tools # code-waechter:ok SICHERHEIT nur in der Wegwerf-VM\n', 'D:\\p\\vm.sh')).toEqual(['RECHTE-AUS!@1'])
+  expect(art('q chat --trust-all-tools # code-waechter:ok SICHERHEIT nur in der Wegwerf-VM\nq chat --trust-all-tools\n', 'D:\\p\\vm.sh')).toEqual(['RECHTE-AUS!@1', 'RECHTE-AUS!@2'])
 })
 
 test('RECHTE-DATEI: Hinweis in Zeile 1 nur für die Dateien, die die Rechte eines KI-Agenten festlegen', () => {
@@ -149,7 +151,9 @@ test('RECHTE-DATEI: Hinweis in Zeile 1 nur für die Dateien, die die Rechte eine
   expect(art('', 'D:\\p\\.mcp.json')).toEqual(['RECHTE-DATEI@1'])
   const nein = ['D:\\p\\settings.json', 'D:\\p\\hooks.json', 'D:\\p\\.vscode\\launch.json', 'D:\\p\\.claude\\settings.json.bak', 'D:\\p\\claude.json', 'D:\\p\\.claude\\agents\\helfer.json', 'D:\\p\\mcp.json']
   for (const p of nein) expect(art('{}\n', p)).toEqual([])
-  expect(art('// code-waechter:ok SICHERHEIT geprüft 27.11.2026\n{}\n', 'D:\\p\\.vscode\\settings.json')).toEqual([])
+  // Erwartung geändert: Sicherheitsscan 04.12.2026 (F18), Entscheid 04.12.2026 - die OK-Marke schaltet den
+  // Hinweis RECHTE-DATEI nicht mehr ab; vorher erwartet: [].
+  expect(art('// code-waechter:ok SICHERHEIT geprüft 27.11.2026\n{}\n', 'D:\\p\\.vscode\\settings.json')).toEqual(['RECHTE-DATEI@1'])
   // Prüfdatei: höchstens der Hinweis, kein roter Fund
   expect(art('{\n  "chat.tools.global.autoApprove": true\n}\n', 'D:\\p\\Tests\\.vscode\\settings.json')).toEqual(['RECHTE-DATEI@1'])
 })

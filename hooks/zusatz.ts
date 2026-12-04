@@ -32,6 +32,7 @@ import { rechteAbschalter } from './rechte'
 import { JS } from './sicherheit'
 import type { SFund } from './sicherheit'
 import { SKRIPTE_DATEI, skripteBefunde } from './skripte'
+import { t } from './i18n'
 import { immerWahr } from './testbetrug'
 import { unsichtbareZeichen } from './unsichtbar'
 
@@ -73,6 +74,19 @@ export function zusatzBefunde(text: string, file: string): SFund[] {
 // ohne Endung zählt nur mit #! am Anfang (sonst kein Fund).
 export function textBefunde(text: string, file: string): SFund[] {
   if (!TEXT_DATEI.test(file) && OHNE_ENDUNG.test(file) && !skriptKopf(text)) return []
-  const funde = unsichtbareZeichen(text, file)
-  return REGEL_DATEI.test(file) ? funde.concat(rechteAbschalter(text, file)).sort((a, b) => a.line - b.line || a.col - b.col) : funde
+  const funde = unsichtbareZeichen(text, file).concat(nullbyte(text))
+  return (REGEL_DATEI.test(file) ? funde.concat(rechteAbschalter(text, file)) : funde).sort((a, b) => a.line - b.line || a.col - b.col)
+}
+
+// F24 (Sicherheitsscan 04.12.2026): Ein Nullbyte machte eine Text- oder Regeldatei zur "Binärdatei", und alle Prüfungen fielen weg;
+// dahinter liess sich eine versteckte Anweisung an eine KI ablegen. In Text- und Regeldateien ist es nie gewollt: roter Fund (erste Stelle).
+export function nullbyte(text: string): SFund[] {
+  const at = text.indexOf('\u0000')
+  if (at === -1) return []
+  const vor = text.slice(0, at)
+  const zeile = vor.split('\n').length
+  const col = at - (vor.lastIndexOf('\n') + 1) + 1
+  return [{ line: zeile, col, code: 'NULLBYTE', schwer: true, scanner: t('Muster', 'pattern'),
+    text: t('Nullbyte (U+0000) in einer Text- oder Regeldatei: Programme halten sie dann für eine Binärdatei und prüfen sie nicht mehr, dahinter lässt sich Text vor dem Auge verstecken - Zeichen löschen.',
+      'null byte (U+0000) in a text or rule file: programs then take it for a binary file and stop checking it, text can be hidden behind it - delete the character.') }]
 }

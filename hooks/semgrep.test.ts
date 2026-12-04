@@ -382,6 +382,10 @@ function sgUmgebung(antwort: (argv: string[]) => Antwort, exe: string | null = E
     },
     kennung: 'probe',
     semgrep: async () => exe ?? undefined,
+    // Erwartung geändert: Sicherheitsscan 04.12.2026 (F17/F19), Entscheid 04.12.2026 - ohne Text und ohne Kopie
+    // geht die echte Datei nur noch aus einem freigegebenen Ordner an Semgrep. Diese Läufe spielen einen freigegebenen Ordner; vorher
+    // fehlte das Feld (die echte Datei ging immer an Semgrep). Der fremde Ordner hat einen eigenen Prüfsatz.
+    vertraut: async () => true,
   }
   return { u, aufrufe, geschrieben, fs }
 }

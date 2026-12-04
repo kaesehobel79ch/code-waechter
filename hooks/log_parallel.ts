@@ -81,7 +81,11 @@ type Interpoliert = { von: number; bis: number; loecher: [number, number][] }
 
 // Stelle nach dem C#-Text, der bei i beginnt (text[i] ist "); vorsatz sind die Zeichen $ und @ direkt davor. Die Löcher {…}
 // interpolierter Texte kommen nach loecher.
-function csTextEnde(text: string, i: number, vorsatz: string, loecher: [number, number][]): number {
+// Sicherheitsscan 04.12.2026 (F39): Texte in Löchern in Texten ($"{$"{…}"}") rufen sich gegenseitig auf; ab MAX_TEXT_TIEFE gilt
+// der Rest als ein Text bis zum Dateiende (kein Stapelüberlauf mehr bei präparierten Dateien).
+const MAX_TEXT_TIEFE = 64
+function csTextEnde(text: string, i: number, vorsatz: string, loecher: [number, number][], stufe = 0): number {
+  if (stufe > MAX_TEXT_TIEFE) return text.length
   const interp = vorsatz.includes('$')
   const woertlich = vorsatz.includes('@')
   const dollar = (vorsatz.match(/\$/g) ?? []).length
@@ -117,7 +121,7 @@ function csTextEnde(text: string, i: number, vorsatz: string, loecher: [number, 
         continue
       }
       const start = k + m
-      const ende = csLochEnde(text, start)
+      const ende = csLochEnde(text, start, stufe + 1)
       loecher.push([start, ende])
       k = ende
       while (text[k] === '}') k++
@@ -129,14 +133,14 @@ function csTextEnde(text: string, i: number, vorsatz: string, loecher: [number, 
 }
 
 // Ende eines Lochs {…}: die schliessende } auf oberster Ebene; Texte darin werden übersprungen.
-function csLochEnde(text: string, von: number): number {
+function csLochEnde(text: string, von: number, stufe: number): number {
   let tiefe = 0
   let k = von
   while (k < text.length) {
     const ch = text[k]
     if (ch === '"') {
       const vorsatz = /[$@]*$/.exec(text.slice(Math.max(0, k - 4), k))?.[0] ?? ''
-      k = csTextEnde(text, k, vorsatz, [])
+      k = csTextEnde(text, k, vorsatz, [], stufe + 1)
       continue
     }
     if (ch === "'") {
@@ -184,13 +188,16 @@ function csInterpolierteTexte(text: string): Interpoliert[] {
 }
 
 // C#-Code für die Prüfung: csBereinigt, dazu die Löcher interpolierter Texte als Code und ohne Zeilen der Vorverarbeitung.
-function csCode(text: string): string {
+// Sicherheitsscan 04.12.2026 (F39): jedes Loch wird wieder als Code gelesen (Rekursion je Ebene, 20000 Ebenen: Stapelüberlauf
+// nach 26 s, gemessen 04.12.2026). Ab MAX_TEXT_TIEFE bleiben tiefere Löcher leer.
+function csCode(text: string, stufe = 0): string {
   const o = csBereinigt(text).split('')
   for (const r of csInterpolierteTexte(text)) {
     for (let k = r.von + 1; k < r.bis && k < o.length; k++) if (o[k] !== '\n' && o[k] !== '\r') o[k] = ' '
     if (text[r.bis - 1] === '"' && r.bis - 1 > r.von) o[r.bis - 1] = '"'
+    if (stufe >= MAX_TEXT_TIEFE) continue
     for (const [a, b] of r.loecher) {
-      const innen = csCode(text.slice(a, b))
+      const innen = csCode(text.slice(a, b), stufe + 1)
       for (let k = 0; k < innen.length && a + k < o.length; k++) o[a + k] = innen[k] ?? ' '
     }
   }
@@ -366,7 +373,19 @@ function melden(c: Ctx, at: number, code: string, schwer: boolean, de: string, e
 
 // ---- C#: Typen, Mitglieder, Deklarationen
 const TYP_KOPF = /\b(?:class|struct|interface|record|enum)\s+@?[A-Za-z_]/
-const ohneAttribute = (kopf: string) => kopf.replace(/\[[^\]]*\]/g, ' ')
+// Sicherheitsscan 04.12.2026 (F33): lineare Suche statt /\[[^\]]*\]/g (viele "[" ohne "]" liefen je "[" bis zum Ende: quadratisch).
+function ohneAttribute(kopf: string): string {
+  const teile: string[] = []
+  let i = 0
+  for (let auf = kopf.indexOf('['); auf !== -1; auf = kopf.indexOf('[', i)) {
+    const zu = kopf.indexOf(']', auf + 1)
+    if (zu === -1) break
+    teile.push(kopf.slice(i, auf), ' ')
+    i = zu + 1
+  }
+  teile.push(kopf.slice(i))
+  return teile.join('')
+}
 const STEUER = new Set(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'fixed', 'when', 'return', 'nameof', 'typeof', 'sizeof', 'checked', 'unchecked', 'await'])
 const KEIN_TYP = new Set(['return', 'throw', 'yield', 'await', 'case', 'else', 'new', 'in', 'out', 'ref', 'is', 'as', 'goto', 'not', 'and', 'or', 'when'])
 
@@ -421,12 +440,33 @@ const MASKIERT: Record<Sprache, RegExp> = {
 // Suchmuster, das \r und \n trifft: \s, Zeichenklasse mit beiden, oder Alternative mit beiden.
 const MUSTER_BEIDE = /\\s|\[[^\]]*\\r[^\]]*\\n[^\]]*\]|\[[^\]]*\\n[^\]]*\\r[^\]]*\]|\\r[^|]*\|[^|]*\\n|\\n[^|]*\|[^|]*\\r/
 
+// Inhalt einer Klammer ab von (nach der öffnenden) bis zur schliessenden, mit höchstens einer inneren Klammer ohne weitere darin;
+// undefined, wenn die Klammer anders gebaut ist oder nicht schliesst.
+function ersteKlammer(text: string, von: number): string | undefined {
+  let innen = 0
+  let offen = false
+  for (let k = von; k < text.length; k++) {
+    const ch = text[k]
+    if (ch === '(') {
+      if (offen || innen > 0) return undefined
+      offen = true
+      innen++
+    } else if (ch === ')') {
+      if (!offen) return text.slice(von, k)
+      offen = false
+    }
+  }
+  return undefined
+}
+
 // Wird im Originaltext \r UND \n entfernt (oder der Text maskiert)? Nur eines von beiden reicht nicht (Semgrep-Probe, Befund 8).
 function bereinigt(orig: string, sprache: Sprache): boolean {
   if (MASKIERT[sprache].test(orig)) return true
-  for (const m of orig.matchAll(/\.ReplaceLineEndings\s*\(([^()]*(?:\([^()]*\))?[^()]*)\)/g)) {
-    const a = (m[1] ?? '').trim()
-    if (a !== '' && !/NewLine|\\[rn]/.test(a)) return true
+  // Sicherheitsscan 04.12.2026 (F33): das Argument wird von Hand bis zur schliessenden Klammer gelesen (höchstens eine innere Klammer
+  // wie bisher); das Muster mit zwei [^()]* hintereinander lief bei langen Texten ohne ")" quadratisch.
+  for (const m of orig.matchAll(/\.ReplaceLineEndings\s*\(/g)) {
+    const a = ersteKlammer(orig, (m.index ?? 0) + m[0].length)?.trim()
+    if (a !== undefined && a !== '' && !/NewLine|\\[rn]/.test(a)) return true
   }
   let cr = false
   let lf = false
