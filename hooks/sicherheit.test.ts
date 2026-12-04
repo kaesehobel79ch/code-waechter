@@ -784,7 +784,7 @@ test('rein: U+061C und U+180E werden zu Leerzeichen', () => {
 })
 
 // Sicherheitsscan 02.12.2026 (F5, F6, F13-F16): Einbindungen, die aus dem Projekt hinaus zeigen (UNC: Windows meldet sich dort mit
-// der Anmeldung des Benutzers an), und #embed. Erwartung aus dem Bauplan_Sicherheitsscan_2026-12-02.txt, Schritt B0.
+// der Anmeldung des Benutzers an), und #embed. Erwartung aus den Funden dieses Scans und ihrer Behebung.
 test('fremdeEinbindung: UNC, Gerät und Laufwerkspfad in #include, #import, AssemblyKeyFile, MASM INCLUDE, #r und Import werden erkannt', () => {
   const rot = [
     '#include "\\\\srv\\x\\a.h"',
