@@ -1,6 +1,6 @@
 {
   "name": "code-waechter",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "Code-Wächter / Code Guard: prüft jede Datei, die Claude schreibt, sofort auf Fehler, Sicherheitslücken und Verbesserungen (C#, VB.NET, F#, C/C++, Assembler, Python, PHP, JavaScript/TypeScript, Vue, Svelte, HTML/CSS/SCSS, XML, JSON, YAML, TOML, SQL, Lua, Luau, Shell, Batch, PowerShell, Java, Kotlin, Go, Rust, Zig, Ruby, Perl, Swift, Dart, Scala, Haskell, OCaml, Elixir, Julia, R, Fortran, Pascal, Ada, Odin, Lisp, MATLAB, Solidity, Terraform, Bicep, CMake, Makefile, Nix, Shader (HLSL, GLSL, Unity, CUDA, WGSL), Verilog, VHDL, Unity, Unreal, Godot, Blender-Skripte) und zeigt alles gegliedert in der Seitenleiste. Führt nie Code aus nicht freigegebenen Ordnern aus. Checks every file Claude writes for errors, security holes and improvements, in German or English.",
   "displayName": "Code-Wächter / Code Guard",
   "author": { "name": "Käse_Hobel" },
@@ -19,7 +19,7 @@
     "freigegebene_ordner": {
       "type": "string",
       "title": "Freigegebene Ordner / Trusted folders",
-      "description": "Nur hier werden Projekte übersetzt und Projekt-Prüfskripte gestartet (das kann Code des Projekts ausführen). Mehrere mit ; trennen, z. B. D:\\Projekte. Leer: nirgends, dann nur Schreibweise. / Only here are projects built and project scripts run (that can run the project's code). Separate several with ;. Empty: nowhere, syntax only.",
+      "description": "Hier werden Projekte übersetzt und Projekt-Prüfskripte gestartet (das kann Code des Projekts ausführen). Die Ordner der Sitzung (Projekt- und Arbeitsordner, dazugenommene Ordner, Notizordner im Temp) gelten immer. Weitere mit ; trennen, z. B. D:\\Projekte. Leer: nur die Ordner der Sitzung. / Projects are built and project scripts run here (that can run the project's code). The session's folders (project and working folder, added folders, scratchpad in Temp) always count. Separate more with ;. Empty: the session's folders only.",
       "default": ""
     },
     "werkzeug_ordner": {

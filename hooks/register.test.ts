@@ -1970,6 +1970,51 @@ test('Sicherheit: freigegeben ist nur der eingestellte Ordner, nicht ein Ordner 
   expect(argvs.some(a => a.includes('build'))).toBe(false)
 })
 
+// Martin 10.12.2026: der Wächter prüft überall, wo der Benutzer arbeitet. Die Ordner der Sitzung (Projekt- und Arbeitsordner,
+// dazugenommene Ordner, Notizordner im Temp) zählen ohne Einstellung als freigegeben; ein fremder Ordner weiterhin nicht.
+const NOTIZORDNER = 'C:\\Users\\Benutzer\\AppData\\Local\\Temp\\claude\\a1b2\\c3d4\\scratchpad'
+const perlLauf = async ($: any, on: any, datei: string): Promise<{ lief: boolean; text: string }> => {
+  withTemp(on)
+  mock.clock(on)
+  on('tool.call', () => toolAnswer as never)
+  on('fs.read', () => ({ value: 'print 1;\n' }))
+  const argvs: string[][] = []
+  on('process.run', (_$: any, e: any) => {
+    argvs.push([...e.argv])
+    return { value: done }
+  })
+  const ran = await $.tool.call({ tool: 'Write', file_path: datei, content: 'x' })
+  return { lief: argvs.some(a => a.includes('-c')), text: (ran.context ?? []).join('\n') }
+}
+
+test('Freigabe: der Notizordner der Sitzung im Temp gilt ohne Einstellung als freigegeben', async ($, on) => {
+  on('session.info', () => ({ value: { transcriptPath: '', scratchpadDir: NOTIZORDNER } }))
+  const r = await perlLauf($, on, `${NOTIZORDNER}\\updateprobe\\s.pl`)
+  expect(r.lief).toBe(true)
+  expect(r.text).not.toContain('Ordner nicht freigegeben')
+})
+
+test('Freigabe: Projektordner, Arbeitsordner und dazugenommene Ordner der Sitzung gelten als freigegeben', async ($, on) => {
+  on('session.root', () => ({ value: 'D:\\Arbeit' }))
+  on('session.cwd', () => ({ value: 'D:\\Arbeit\\Unterordner' }))
+  const r = await perlLauf($, on, 'D:\\Arbeit\\Quelle\\s.pl')
+  expect(r.lief).toBe(true)
+})
+
+test('Freigabe Gegenprobe: ausserhalb der Ordner der Sitzung und der Einstellung läuft weiter nichts', async ($, on) => {
+  on('session.root', () => ({ value: 'D:\\Arbeit' }))
+  on('session.info', () => ({ value: { transcriptPath: '', scratchpadDir: NOTIZORDNER } }))
+  const r = await perlLauf($, on, 'D:\\Arbeitsplatz\\s.pl')
+  expect(r.lief).toBe(false)
+  expect(r.text).toContain('Ordner nicht freigegeben')
+})
+
+test('Freigabe Gegenprobe: ".." führt nicht aus dem Notizordner der Sitzung hinaus', async ($, on) => {
+  on('session.info', () => ({ value: { transcriptPath: '', scratchpadDir: NOTIZORDNER } }))
+  const r = await perlLauf($, on, `${NOTIZORDNER}\\..\\..\\fremd\\s.pl`)
+  expect(r.lief).toBe(false)
+})
+
 test('Sicherheit: perl -c (führt BEGIN-Blöcke aus) läuft nur in freigegebenen Ordnern', async ($, on) => {
   withTemp(on)
   mock.clock(on)

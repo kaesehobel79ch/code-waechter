@@ -438,8 +438,30 @@ async function realOf($: any, p: string): Promise<string | undefined> {
 
 let trustedRoots: Promise<string[]> | undefined
 
+// Ordner der Sitzung zählen immer als freigegeben, ohne Einstellung (Martin 10.12.2026: "Der muss für alle Nutzer überall, wo sie
+// programmieren und Sachen ablegen, das scannen können"): der Projektordner und der Arbeitsordner, in dem der Benutzer Claude
+// gestartet hat (beim ersten Start in einem Ordner fragt Claude Code, ob er ihm vertraut), die Ordner, die er dazugenommen hat
+// (/add-dir, Einstellungen), und der eigene Notizordner der Sitzung im Temp-Ordner (scratchpad). Vorher galt dieser Notizordner nie
+// als freigegeben: Probeprojekte dort wurden nicht übersetzt und hiessen "nicht geprüft" (Mod Keller, 10.12.2026).
+// Kann die Sitzung einen Ordner nicht nennen (ältere Claude-Code-Fassung, Prüfsätze), fehlt nur dieser Ordner.
+async function sitzungsOrdner($: any): Promise<string[]> {
+  const out: string[] = []
+  const nimm = async (frage: () => Promise<unknown>): Promise<void> => {
+    try {
+      const v = await frage()
+      for (const p of Array.isArray(v) ? v : [v]) if (typeof p === 'string' && (/^[a-z]:[\\/]/i.test(p) || /^[\\/]{2}[^\\/]/.test(p))) out.push(p)
+    } catch {
+      // Die Sitzung kennt diese Frage nicht (ältere Fassung, Prüfsatz): dieser Ordner zählt dann nicht, die übrigen schon.
+    }
+  }
+  await nimm(() => $.session.root())
+  await nimm(() => $.session.cwd())
+  await nimm(async () => (await $.session.info())?.scratchpadDir)
+  await nimm(async () => ((await $.state.get({ plugin: 'engine', key: 'rules' }))?.value?.directories ?? []).map((d: { path?: unknown }) => d?.path))
+  return out
+}
+
 async function isTrusted($: any, path: string): Promise<boolean> {
-  if (TRUSTED.length === 0) return false
   trustedRoots =
     trustedRoots ??
     (async () => {
@@ -451,7 +473,14 @@ async function isTrusted($: any, path: string): Promise<boolean> {
       }
       return [...roots]
     })()
-  const roots = await trustedRoots
+  // Die Ordner der Sitzung bei jeder Frage neu: /cd, /add-dir und Helfer mit eigenem Arbeitsordner ändern sie.
+  const roots = [...(await trustedRoots)]
+  for (const dir of await sitzungsOrdner($)) {
+    roots.push(collapsePath(dir))
+    const real = await realOf($, dir)
+    if (real) roots.push(real)
+  }
+  if (roots.length === 0) return false
   const roh = foldPath(path)
   if (ASCII_DOPPELGAENGER(roh)) return false
   if (!inside(collapsePath(roh), roots)) return false
@@ -468,8 +497,8 @@ async function isTrusted($: any, path: string): Promise<boolean> {
 
 const NOT_TRUSTED = (): string =>
   t(
-    'Ordner nicht freigegeben (Einstellung "Freigegebene Ordner"); dort läuft nichts, was Code des Projekts ausführen kann',
-    'folder not trusted (setting "Trusted folders"); nothing that could run the project\'s code is started there',
+    'Ordner nicht freigegeben (weder Ordner der Sitzung noch Einstellung "Freigegebene Ordner"); dort läuft nichts, was Code des Projekts ausführen kann',
+    'folder not trusted (neither a folder of the session nor setting "Trusted folders"); nothing that could run the project\'s code is started there',
   )
 
 // Übersetzer und Prüfer folgen #include, AssemblyKeyFile, #r, INCLUDE ... (Sicherheitsscan 02.12.2026, F5/F6/F13-F16): zeigt eine
