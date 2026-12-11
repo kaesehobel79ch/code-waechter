@@ -58,6 +58,7 @@ Fehlt ein Prüfprogramm, heißt es offen **NICHT GEPRÜFT** mit Grund, nie ein f
 - Eine Stelle lässt sich bewusst von einem Muster ausnehmen (Kommentar am Zeilenende, z. B. `// code-waechter:ok SEC-EVAL`); die Meldung nennt solche Stellen immer. Für Zugangsdaten gilt das nie.
 - Neu in 1.8.1: Bevor eine Datei ausserhalb der freigegebenen Ordner an ein Prüfprogramm geht, das Einbindungen folgt (C/C++, MASM, Rust, TypeScript, Sass, PowerShell), liest die Mod deren Einbindungen selbst. Netzwerkpfade (`\\server`), Verknüpfungen, Datenströme (`a.h::$DATA`) und Umwege über Kommentare, Fortsetzungszeilen, Makros, `##` oder `_Pragma` verhindern die Prüfung; die Datei bleibt dann „nicht geprüft“. Sehr grosse Dateien brauchen in keinem Muster mehr quadratische Zeit.
 - Neu in 1.8.2: Die Ordner der Sitzung gelten ohne Einstellung als freigegeben, auch der Notizordner der Sitzung im Temp. Probeprojekte dort werden jetzt voll übersetzt und geprüft statt „nicht geprüft“.
+- Neu in 1.8.3: Ruft Claude `/scan`, `/waechter-werkzeuge` oder `/waechter-leeren` selbst auf, übernimmt die Mod den Befehl jetzt genauso wie einen getippten (vorher kam nur der Hinweis, der Code-Wächter habe den Befehl nicht abgefangen). Die C/C++-Prüfung auf offene Handles ist bei sehr vielen Stellen schneller. Neue Abschnitte „Beispiele“, „Datenschutz“ und „Hilfe und Fehler melden“; Links auf Datenschutz und Hilfe in der Plugin-Beschreibung.
 
 ## Befehle
 
@@ -117,7 +118,7 @@ claude plugin install code-waechter@kaese-hobel
 Danach:
 
 1. Claude Code neu starten oder `/reload-plugins` eingeben.
-2. Die Einstellungen der Mod öffnen und die freigegebenen Ordner eintragen, z. B. `D:\Projekte` (nur dort werden Projekte übersetzt):
+2. Wer Projekte auch ausserhalb des Ordners übersetzen lassen will, in dem Claude läuft: die Einstellungen der Mod öffnen und weitere freigegebene Ordner eintragen, z. B. `D:\Projekte`:
 
    ```
    /plugin configure code-waechter@kaese-hobel
@@ -132,6 +133,27 @@ claude plugin update code-waechter@kaese-hobel
 ```
 
 Wichtig: Wie jede Mod läuft der Code-Wächter mit den Rechten des Benutzers. Er startet Prüfprogramme, aber nie das geprüfte Programm selbst, und übersetzt Projekte nur in freigegebenen Ordnern (siehe „Sicherheit“).
+
+## Beispiele
+
+1. **Programm schreiben lassen:** „Schreibe eine C#-Konsolenanwendung, die eine CSV-Datei einliest und die Summe der zweiten Spalte ausgibt.“ Nach jedem Schreiben übersetzt der Wächter das Projekt. Ein Fehler, z. B. ein falscher Name, geht sofort an Claude zurück, Claude behebt ihn, und die Seitenleiste zeigt danach „OK“.
+2. **Sicherheitslücke abfangen:** „Schreibe ein Python-Skript, das sich mit Benutzer und Passwort an einer Datenbank anmeldet.“ Steht das Passwort fest im Code, meldet der Wächter das rot (Bandit, Gitleaks), und Claude baut es um, z. B. auf eine Eingabe oder eine Umgebungsvariable.
+3. **Ganzes Projekt prüfen:** `/scan D:\Projekte\MeinProgramm` prüft alle Dateien des Ordners und schreibt einen Fehlerbericht in die Ablage. `/waechter-werkzeuge` zeigt vorher, welche Prüfprogramme da sind und welche fehlen.
+
+## Datenschutz
+
+Der Code-Wächter sammelt keine persönlichen Daten und keine Gesprächsinhalte und schickt nichts an den Entwickler. Er liest nur die Dateien, die Claude schreibt oder ändert, und die Dateien, die mit `/scan` geprüft werden.
+
+Ins Internet geht nur:
+
+- **Paketnamen:** Kommt in einer Paketdatei ein neues Paket dazu, fragt der Wächter bei der offiziellen Paketquelle nach, ob es das Paket gibt (`api.nuget.org`, `pypi.org`, `registry.npmjs.org`). Gesendet wird nur der Name des Pakets.
+- **Prüfprogramme:** Nur auf den Befehl `/waechter-werkzeuge install` lädt der Wächter Prüfprogramme direkt beim Hersteller (z. B. `github.com`, `nodejs.org`, `python.org`, npm, PyPI).
+
+Alles andere läuft auf dem eigenen Rechner (Semgrep mit `--metrics=off`, OSV-Scanner ohne Netz). Gespeichert wird nur dort: Fehlerberichte, `security-report.txt` und `Haertungsprotokoll.txt` in der Ablage (sie bleiben, bis man sie löscht) und die Einträge der Seitenleiste (sie verschwinden nach 48 Stunden). Gefundene Schlüssel stehen nie im Klartext darin. Der Projektleiter-Chat ist ein Chat auf demselben Rechner.
+
+## Hilfe und Fehler melden
+
+Fragen, Fehler und Sicherheitsprobleme bitte als Issue melden: https://github.com/kaesehobel79ch/code-waechter/issues
 
 ## Hinweis zur Entwicklung
 
@@ -153,6 +175,8 @@ It covers C#/.NET and XAML (a C# file without a project, or excluded by its proj
 
 **New in 1.8.2:** the session's folders count as trusted without any setting, the session's scratchpad in Temp included. Test projects there are now fully built and checked instead of "not checked".
 
+**New in 1.8.3:** when Claude calls `/scan`, `/waechter-werkzeuge` or `/waechter-leeren` itself, the mod now takes the command over just like a typed one (before, only the note that the Code Guard did not handle the command came back). The C/C++ check for open handles is faster on very many occurrences. New sections "Examples", "Privacy" and "Support"; privacy and support links in the plugin manifest.
+
 **Commands:** `/waechter` (sidebar), `/waechter-leeren` (clear the sidebar, reports stay), `/scan <project | all | folder | file>`, `/waechter-werkzeuge [install <name> | install all]`. Projects for `/scan` are listed in `Projekte.txt` (one line per project: `name | folder | lead chat`). Folders containing `.code-guard-skip` are skipped. Binary files (a null byte in the first 8000 bytes, e.g. a game model with a shader extension) and NuGet folders `packages\<name>.<version>` are not checked; the report lists the binary files passed over. Messages are in German or English (setting "Language": auto, de, en).
 
 **Requirements:** Windows 10 or 11 (64-bit); Claude Code in the terminal, the desktop app (Code tab) or VS Code – not the claude.ai chat or cloud sessions; Python (e.g. the `py` launcher) for Python, XML, JSON, YAML, HTML, CSS, SQL and for installing the language packages; the .NET SDK, Visual Studio with C++ or the Windows SDK for the languages that use them. Missing checkers are installed with `/waechter-werkzeuge`; anything missing is reported openly as "not checked". For known package vulnerabilities: `winget install Google.OSVScanner`, then load the databases once, one package file per source (NuGet, PyPI, npm): `osv-scanner scan source --offline-vulnerabilities --download-offline-databases -L <package file>`. `cl /analyze` and clang-tidy come with a C++ workload of Visual Studio.
@@ -173,9 +197,30 @@ claude plugin marketplace add kaesehobel79ch/code-waechter
 claude plugin install code-waechter@kaese-hobel
 ```
 
-Then restart Claude Code or run `/reload-plugins`, enter your trusted folders in the mod settings (`/plugin configure code-waechter@kaese-hobel`), and run `/waechter-werkzeuge install all`. Update with `claude plugin update code-waechter@kaese-hobel`.
+Then restart Claude Code or run `/reload-plugins`, optionally enter more trusted folders in the mod settings (`/plugin configure code-waechter@kaese-hobel`; the folder Claude runs in always counts), and run `/waechter-werkzeuge install all`. Update with `claude plugin update code-waechter@kaese-hobel`.
 
 Like every mod, Code Guard runs with your user rights. It starts checkers but never the program being checked, and builds projects only in trusted folders.
+
+## Examples
+
+1. **Have a program written:** "Write a C# console app that reads a CSV file and prints the sum of the second column." After every write the mod builds the project. An error, such as a wrong name, goes straight back to Claude, Claude fixes it, and the sidebar then shows "OK".
+2. **Catch a security hole:** "Write a Python script that logs in to a database with a user name and password." If the password is hard-coded, the mod reports it in red (Bandit, Gitleaks), and Claude changes it, e.g. to an input or an environment variable.
+3. **Check a whole project:** `/scan D:\Projects\MyProgram` checks every file in the folder and writes an error report to the storage folder. `/waechter-werkzeuge` first shows which checkers are installed and which are missing.
+
+## Privacy
+
+Code Guard collects no personal data and no conversation content and sends nothing to the developer. It reads only the files Claude writes or edits and the files checked with `/scan`.
+
+Only this goes to the internet:
+
+- **Package names:** when a new package appears in a package file, the mod asks the official registry whether the package exists (`api.nuget.org`, `pypi.org`, `registry.npmjs.org`). Only the package name is sent.
+- **Checkers:** only on the command `/waechter-werkzeuge install` does the mod download checkers straight from their vendors (e.g. `github.com`, `nodejs.org`, `python.org`, npm, PyPI).
+
+Everything else runs on your own computer (Semgrep with `--metrics=off`, OSV-Scanner offline). Data is stored only there: error reports, `security-report.txt` and `Haertungsprotokoll.txt` in the storage folder (kept until you delete them) and the sidebar entries (gone after 48 hours). Secrets found are never stored in clear text. The lead chat is a chat on the same computer.
+
+## Support
+
+Please report questions, bugs and security issues as an issue: https://github.com/kaesehobel79ch/code-waechter/issues
 
 ## Development note
 

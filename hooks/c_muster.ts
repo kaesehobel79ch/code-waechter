@@ -577,11 +577,23 @@ function zielVor(code: string, at: number): string | undefined {
 // im Juliet-Prüfsatz: die "Sink"-Funktionen prüfen und schliessen selbst).
 const BENUTZT_SOFORT = /^(?:mem\w*|str\w*|wcs\w*|_?mbs\w*|_?tcs\w*|w?printf|puts|fputs|fgets|fgetws|fread|fwrite|\w*ZeroMemory|\w*CopyMemory|\w*FillMemory|\w*MoveMemory|StringC\w+|lstr\w+|printLine|printWLine|SetEvent|ResetEvent|PulseEvent|FlushFileBuffers|SetEndOfFile|GetFileType|CancelIo|sizeof|_msize)$/
 function uebergabe(code: string, p: number, laenge: number): boolean {
-  // erst die billige Bedingung danach (zweite Gegenprüfung 04.12.2026: g(h,h,...) mit 500000 Stellen las je Stelle 80 Zeichen)
-  if (!/^\s*\)/.test(code.slice(p + laenge, p + laenge + 20))) return false
+  // erst die billige Bedingung danach (zweite Gegenprüfung 04.12.2026: g(h,h,...) mit 500000 Stellen las je Stelle 80 Zeichen);
+  // ohne Textstück und Suchmuster je Stelle (11.12.2026: in der Laufzeit von Claude Code 2.1.345 sonst über 2 s für 700000 Stellen)
+  if (!klammerZuBald(code, p + laenge)) return false
   const davor = /([A-Za-z_]\w*)\s*\(\s*&?\s*$/.exec(code.slice(Math.max(0, p - 80), p))
-  if (!davor?.[1] || KEIN_NAME.has(davor[1]) || BENUTZT_SOFORT.test(davor[1])) return false
-  return /^\s*\)/.test(code.slice(p + laenge, p + laenge + 20))
+  return !(!davor?.[1] || KEIN_NAME.has(davor[1]) || BENUTZT_SOFORT.test(davor[1]))
+}
+// Steht ab p nach Leerraum eine ")" innerhalb von 20 Zeichen (wie /^\s*\)/ auf code.slice(p, p + 20))?
+function klammerZuBald(code: string, p: number): boolean {
+  const halt = Math.min(code.length, p + 20)
+  let k = p
+  while (k < halt && istLeer(code.charCodeAt(k))) k++
+  return k < halt && code.charCodeAt(k) === 41
+}
+// Wie /\s/ für ein einzelnes Zeichen (Zeichencode), ohne Suchmuster für die üblichen Zeichen.
+function istLeer(c: number): boolean {
+  if (c < 128) return c === 32 || (c >= 9 && c <= 13)
+  return /\s/.test(String.fromCharCode(c))
 }
 
 // Hat «name» vor der Stelle zuletzt NULL bekommen (p = NULL; ... p = realloc(p, n))? Dann ist realloc(NULL, n) wie malloc und
@@ -657,7 +669,7 @@ function stellenVon(code: string, fn: Fn, name: string): number[] {
     karte = new Map()
     for (const m of code.slice(fn.start, fn.ende).matchAll(/[A-Za-z_]\w*/g)) {
       const p = fn.start + (m.index ?? 0)
-      if (/[\w.>]/.test(code[p - 1] ?? '')) continue
+      if (p > 0 && wortOderFeld(code.charCodeAt(p - 1))) continue
       const liste = karte.get(m[0])
       if (liste) liste.push(p)
       else karte.set(m[0], [p])
@@ -668,18 +680,36 @@ function stellenVon(code: string, fn: Fn, name: string): number[] {
 }
 // Zweite Gegenprüfung 04.12.2026: Je Stelle las leckBild bis VORLAUF Zeichen zurück (g(h,h,...) mit 500000 Stellen: Milliarden
 // Schritte). Darum je Funktion einmal vorberechnet, wo vor jeder Stelle die letzte Grenze bzw. das letzte Schlüsselwort beginnt;
-// eine Abfrage vergleicht dann nur noch zwei Zahlen.
-type LeckKarte = { satzA: Int32Array; satzB: Int32Array; typWort: Int32Array; rueckgabe: Int32Array; huelle: Int32Array }
+// eine Abfrage sucht dann nur noch binär in zwei Trefferlisten.
+type LeckKarte = { satzA: Treffer; satzB: Treffer; typWort: Treffer; rueckgabe: Treffer; huelle: Treffer }
 const leckKarten = new WeakMap<Fn, LeckKarte>()
-// a[i]: Beginn des letzten Treffers von re, der bis fn.start + i ganz steht, sonst -1.
-function letzteVor(code: string, fn: Fn, re: RegExp): Int32Array {
-  const a = new Int32Array(fn.ende - fn.start + 1).fill(-1)
+// Wie /[\w.>]/ für ein einzelnes Zeichen (Zeichencode).
+function wortOderFeld(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 62
+}
+// Die Treffer von re in der Funktion, aufsteigend: ende relativ zu fn.start, anfang absolut. Vorher eine Tabelle mit einem Eintrag
+// je Zeichen der Funktion (11.12.2026: fünf Tabellen über 1,4 Millionen Zeichen kosteten in der Laufzeit von Claude Code 2.1.345
+// den grössten Teil von H11); die Treffer folgen ohne Überlappung aufeinander, darum genügt die binäre Suche in letzterBis.
+type Treffer = { ende: number[]; anfang: number[] }
+function letzteVor(code: string, fn: Fn, re: RegExp): Treffer {
+  const ende: number[] = []
+  const anfang: number[] = []
   for (const m of code.slice(fn.start, fn.ende).matchAll(re)) {
-    const e = (m.index ?? 0) + m[0].length
-    if (e < a.length) a[e] = fn.start + (m.index ?? 0)
+    ende.push((m.index ?? 0) + m[0].length)
+    anfang.push(fn.start + (m.index ?? 0))
   }
-  for (let i = 1; i < a.length; i++) if ((a[i] ?? -1) < (a[i - 1] ?? -1)) a[i] = a[i - 1] ?? -1
-  return a
+  return { ende, anfang }
+}
+// Beginn des letzten Treffers, der bis fn.start + i ganz steht, sonst -1.
+function letzterBis(tr: Treffer, i: number): number {
+  let lo = 0
+  let hi = tr.ende.length
+  while (lo < hi) {
+    const mitte = (lo + hi) >> 1
+    if ((tr.ende[mitte] ?? 0) <= i) lo = mitte + 1
+    else hi = mitte
+  }
+  return lo === 0 ? -1 : (tr.anfang[lo - 1] ?? -1)
 }
 function leckKarte(code: string, fn: Fn): LeckKarte {
   let k = leckKarten.get(fn)
@@ -696,23 +726,24 @@ function leckKarte(code: string, fn: Fn): LeckKarte {
   return k
 }
 // Steht im Satz vor p (ab der letzten Grenze, höchstens VORLAUF Zeichen zurück) ein Treffer der Liste wort?
-function imSatz(fn: Fn, p: number, grenze: Int32Array, wort: Int32Array): boolean {
+function imSatz(fn: Fn, p: number, grenze: Treffer, wort: Treffer): boolean {
   const i = p - fn.start
-  const anfang = Math.max(fn.start, p - VORLAUF, (grenze[i] ?? -1) + 1)
-  return (wort[i] ?? -1) >= anfang
+  const w = letzterBis(wort, i)
+  if (w < 0) return false
+  return w >= Math.max(fn.start, p - VORLAUF, letzterBis(grenze, i) + 1)
 }
 // Letztes Zeichen vor p, das kein Leerraum ist (Index, sonst -1), höchstens VORLAUF zurück.
 function vorZeichen(code: string, start: number, p: number): number {
   let k = p - 1
   const halt = Math.max(start, p - VORLAUF)
-  while (k >= halt && /\s/.test(code[k] ?? '')) k--
+  while (k >= halt && istLeer(code.charCodeAt(k))) k--
   return k >= halt ? k : -1
 }
 // Erstes Zeichen ab p, das kein Leerraum ist (sonst Leertext), höchstens VORLAUF weit.
 function nachZeichen(code: string, p: number): string {
   let k = p
   const halt = Math.min(code.length, p + VORLAUF)
-  while (k < halt && /\s/.test(code[k] ?? '')) k++
+  while (k < halt && istLeer(code.charCodeAt(k))) k++
   return k < halt ? (code[k] ?? '') : ''
 }
 // Wort direkt vor der Klammer bei klammer (ohne Leerraum dazwischen), z. B. "CloseHandle" in "CloseHandle (".
@@ -728,12 +759,13 @@ function leckBild(code: string, fn: Fn, name: string, schliesser: string): Leck 
   if (alt) return alt
   const b: Leck = { erklaert: Infinity, geschlossen: false, entkommt: false, weiter: false }
   const lk = leckKarte(code, fn)
+  const mitBereich = `::${schliesser}`
   for (const p of stellenVon(code, fn, name)) {
     const vk = vorZeichen(code, fn.start, p)
     const vorC = vk < 0 ? '' : (code[vk] ?? '')
     const vorWort = vorC === '(' ? wortVorKlammer(code, fn.start, vk) : ''
     const nachC = nachZeichen(code, p + name.length)
-    const imSchliesser = vorWort === schliesser || vorWort.endsWith(`::${schliesser}`)
+    const imSchliesser = vorWort === schliesser || vorWort.endsWith(mitBereich)
     if (b.erklaert === Infinity && imSatz(fn, p, lk.satzA, lk.typWort)) b.erklaert = p
     const zu = nachC === ')'
     if (zu && imSchliesser) b.geschlossen = true

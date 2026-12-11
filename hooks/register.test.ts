@@ -908,6 +908,44 @@ test('/code-waechter:scan aus der Liste der Desktop-App macht dasselbe wie /scan
   expect(String(r.text)).toContain('/scan all')
 })
 
+// Ruft Claude /scan über das Skill-Werkzeug auf, kam vorher nur der Platzhaltertext aus commands\scan.md an.
+const PLATZHALTER = 'Diesen Befehl beantwortet der Code-Wächter selbst. Kommt dieser Text trotzdem an, sag dem Benutzer, dass der Code-Wächter den Befehl nicht abgefangen hat.'
+
+test('Skill-Aufruf: /scan, von Claude selbst aufgerufen, übernimmt der Wächter wie den getippten Befehl', VERTRAUT, async ($, on) => {
+  mock.clock(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\Probe' : e.name === 'TEMP' ? 'C:\\Temp' : undefined }))
+  on('fs.read', () => ({ deny: 'fehlt' }) as never)
+  on('fs.write', () => ({ value: undefined }))
+
+  const r = await $.skill.prompt({ skill: 'code-waechter:scan', text: `${PLATZHALTER}\n\nARGUMENTS: `, pluginName: 'code-waechter' } as never)
+
+  expect(String(r.text)).toContain('/scan all')
+  expect(String(r.text)).not.toContain('nicht abgefangen')
+})
+
+test('Skill-Aufruf: die Argumente aus der Zeile "ARGUMENTS:" gehen an den Befehl', VERTRAUT, async ($, on) => {
+  mock.clock(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\Probe' : e.name === 'TEMP' ? 'C:\\Temp' : undefined }))
+  on('fs.read', (_$, e) => ({ value: e.path.endsWith('Projekte.txt') ? 'Probe | D:\\proj | -\n' : '' }))
+  on('fs.write', () => ({ value: undefined }))
+
+  const r = await $.skill.prompt({ skill: 'code-waechter:scan', text: `${PLATZHALTER}\n\nARGUMENTS: Gibtsnicht`, pluginName: 'code-waechter' } as never)
+
+  expect(String(r.text)).toContain('Gibtsnicht')
+  expect(String(r.text)).not.toContain('nicht abgefangen')
+})
+
+test('Skill-Aufruf Gegenprobe: der Skill einer anderen Mod mit gleichem Kurznamen bleibt unberührt', VERTRAUT, async ($, on) => {
+  mock.clock(on)
+  // Unter den Mods antwortet die Engine mit dem Text, wie die fremde Mod ihn liefert.
+  on('skill.prompt', ((_$: unknown, e: { text: string }) => ({ text: e.text })) as never)
+  const r = await $.skill.prompt({ skill: 'claude-security:scan', text: 'Fremder Skill-Text\n\nARGUMENTS: all' } as never)
+  const r2 = await $.skill.prompt({ skill: 'scan', text: 'Eigener Skill eines Benutzers\n\nARGUMENTS: all' } as never)
+
+  expect(String(r.text)).toBe('Fremder Skill-Text\n\nARGUMENTS: all')
+  expect(String(r2.text)).toBe('Eigener Skill eines Benutzers\n\nARGUMENTS: all')
+})
+
 test('/scan eines Projekts schreibt den Fehlerbericht und benachrichtigt den Projektleiter', VERTRAUT, async ($, on) => {
   mock.clock(on)
   on('tool.call', () => toolAnswer as never)

@@ -7412,6 +7412,17 @@ function ageText(ms: number): string {
   return h < 48 ? t(`vor ${h} Std.`, `${h} h ago`) : t(`vor ${Math.floor(h / 24)} Tagen`, `${Math.floor(h / 24)} days ago`)
 }
 
+// Die Befehle der Mod, ob getippt (command.run) oder von Claude aufgerufen (skill.prompt). /scan und /waechter-werkzeuge
+// kommen zweimal an: als angemeldeter Befehl (Liste im Terminal) und als commands\*.md (Liste der Desktop-App, dort mit
+// dem Namen der Mod davor). undefined: kein Befehl dieser Mod.
+async function eigenerBefehl($: any, name: string, args: string): Promise<string | undefined> {
+  const kurz = name.replace(/^code-waechter:/, '')
+  if (kurz === 'scan') return scanCommand($, args)
+  if (kurz === 'waechter-werkzeuge') return toolsCommand($, args)
+  if (kurz === 'waechter-leeren') return clearDisplay($)
+  return undefined
+}
+
 export const register: Register = (on, options) => {
   PYTHON = String(options.python_befehl ?? '').trim().split(/\s+/).filter(x => x.length > 0)
   if (PYTHON.length === 0) PYTHON = ['py']
@@ -7462,14 +7473,22 @@ export const register: Register = (on, options) => {
 
   // /scan und /waechter-werkzeuge kommen zweimal an: als oben angemeldeter Befehl (Liste im Terminal) und als
   // commands\*.md (Liste der Desktop-App, dort mit dem Namen der Mod davor).
-  on('command.run', async ($, e, next) =>
-    e.command === 'scan' || e.command === 'code-waechter:scan'
-      ? { text: await scanCommand($, String(e.args ?? '')) }
-      : e.command === 'waechter-werkzeuge' || e.command === 'code-waechter:waechter-werkzeuge'
-        ? { text: await toolsCommand($, String(e.args ?? '')) }
-        : e.command === 'waechter-leeren' || e.command === 'code-waechter:waechter-leeren'
-          ? { text: await clearDisplay($) }
-          : next(e)).catch(((_$: any, e: any, next: any) => next(e)) as any)
+  on('command.run', async ($, e, next) => {
+    const text = await eigenerBefehl($, e.command, String(e.args ?? ''))
+    return text === undefined ? next(e) : { text }
+  }).catch(((_$: any, e: any, next: any) => next(e)) as any)
+
+  // Ruft Claude einen Befehl selbst auf (Skill-Werkzeug), kommt kein command.run, nur der Text aus commands\*.md
+  // ("Diesen Befehl beantwortet der Code-Wächter selbst ..."). Hier übernimmt der Wächter auch diesen Weg; Claude liest das
+  // Ergebnis statt des Texts. Claude Code hängt die Argumente als letzte Zeile "ARGUMENTS: <Wert>" an, wenn der Text keinen
+  // Platzhalter hat (code.claude.com/docs/en/skills, "Available string substitutions").
+  on('skill.prompt', async ($, e, next) => {
+    const eigen = e.pluginName === 'code-waechter' || e.skill.startsWith('code-waechter:')
+    if (!eigen) return next(e)
+    const args = /(?:^|\n)ARGUMENTS:[ \t]*([^\n]*)\s*$/.exec(e.text)?.[1]?.trim() ?? ''
+    const text = await eigenerBefehl($, e.skill, args)
+    return text === undefined ? next(e) : { text }
+  }).catch(((_$: any, e: any, next: any) => next(e)) as any)
 
   on('turn.complete', autoReport as any)
 
